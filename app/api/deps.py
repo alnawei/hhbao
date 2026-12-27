@@ -11,11 +11,13 @@ from app.core.exceptions import AuthenticationError, PermissionDeniedError, Vali
 from app.services.bot_service import BotService
 from app.services.claim_service import ClaimService
 from app.services.group_service import GroupService
+from app.services.invitation_service import InvitationService
 from app.services.packet_service import PacketService
 from app.services.permission_service import PermissionService
 from app.services.point_service import PointService
 from app.services.round_service import RoundService
 from app.services.staff_fund_service import StaffFundService
+from app.services.staff_service import StaffService
 from app.services.user_service import UserService
 
 
@@ -84,6 +86,20 @@ def get_staff_fund_service(
 ) -> StaffFundService:
     """Construct a StaffFundService bound to the request session."""
     return StaffFundService(session)
+
+
+def get_staff_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> StaffService:
+    """Construct a StaffService bound to the request session."""
+    return StaffService(session)
+
+
+def get_invitation_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> InvitationService:
+    """Construct an InvitationService bound to the request session."""
+    return InvitationService(session)
 
 
 def get_packet_service(

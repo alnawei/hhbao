@@ -9,9 +9,11 @@ from fastapi.responses import JSONResponse
 
 from app.api import bots as bots_api
 from app.api import groups as groups_api
+from app.api import invitations as invitations_api
 from app.api import packets as packets_api
 from app.api import points as points_api
 from app.api import rounds as rounds_api
+from app.api import staff as staff_api
 from app.api import users as users_api
 from app.api import webhooks as webhooks_api
 from app.bots.manager import BotManager
@@ -108,7 +110,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=active_settings.app_name,
-        version="0.5.0",
+        version="0.6.0",
         lifespan=lifespan,
     )
     register_exception_handlers(app)
@@ -118,6 +120,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(points_api.router)
     app.include_router(packets_api.router)
     app.include_router(rounds_api.router)
+    app.include_router(staff_api.router)
+    app.include_router(invitations_api.router)
     app.include_router(webhooks_api.router)
 
     @app.get("/health", tags=["system"])

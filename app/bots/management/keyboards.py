@@ -2,9 +2,11 @@
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from app.schemas.bot import BotResponse
 from app.schemas.group import GroupResponse
 from app.schemas.packet import PacketDetailResponse
 from app.schemas.round import RoundDetailResponse
+from app.schemas.staff import StaffDetailResponse
 from app.schemas.user import UserDetailResponse
 
 
@@ -462,4 +464,153 @@ def build_round_detail_keyboard(
         )
     rows.append([InlineKeyboardButton(text="⬅️ 返回轮次列表", callback_data="mgmt:rounds:list:1")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# -------------------- Phase 6: Restricted Staff Menu -------------------- #
+def build_staff_restricted_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💰 我的礼包资金", callback_data="staff:fund"),
+                InlineKeyboardButton(text="🔗 我的邀请链接", callback_data="staff:invites"),
+            ],
+            [
+                InlineKeyboardButton(text="📊 我的群组统计", callback_data="staff:stats"),
+                InlineKeyboardButton(text="📝 我的奖励审核", callback_data="staff:reviews"),
+            ],
+        ]
+    )
+
+
+def build_staff_back_home_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ 返回工作人员菜单", callback_data="staff:home")]
+        ]
+    )
+
+
+# -------------------- Phase 6: Admin Staff Management -------------------- #
+def build_staff_management_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📋 工作人员列表", callback_data="mgmt:staff:list:1"),
+                InlineKeyboardButton(text="➕ 添加工作人员", callback_data="mgmt:staff:add"),
+            ],
+            [
+                InlineKeyboardButton(text="👨‍💼 负责人分配", callback_data="mgmt:staff:assign:primary"),
+                InlineKeyboardButton(text="🤝 协助人员", callback_data="mgmt:staff:assign:assistant"),
+            ],
+            [
+                InlineKeyboardButton(text="🔗 邀请链接", callback_data="mgmt:staff:invites:1"),
+                InlineKeyboardButton(text="📊 工作人员统计", callback_data="mgmt:staff:stats:1"),
+            ],
+            [InlineKeyboardButton(text="⬅️ 返回主菜单", callback_data="mgmt:home")],
+        ]
+    )
+
+
+def build_staff_list_keyboard(
+    *,
+    staff_items: list[StaffDetailResponse],
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for st in staff_items:
+        label = st.first_name or (f"@{st.username}" if st.username else f"TG {st.telegram_user_id}")
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"#{st.id} {label} [{st.staff_status.value}]",
+                    callback_data=f"mgmt:staff:detail:{st.id}",
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav.append(
+            InlineKeyboardButton(text="⬅️ 上一页", callback_data=f"mgmt:staff:list:{page - 1}")
+        )
+    if page < total_pages:
+        nav.append(
+            InlineKeyboardButton(text="下一页 ➡️", callback_data=f"mgmt:staff:list:{page + 1}")
+        )
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="⬅️ 返回工作人员管理", callback_data="mgmt:staff")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_staff_detail_keyboard(
+    staff_id: int,
+    *,
+    is_active: bool,
+) -> InlineKeyboardMarkup:
+    toggle_text = "🚫 停用工作人员" if is_active else "✅ 启用工作人员"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="划拨礼包资金", callback_data=f"mgmt:staff:alloc:{staff_id}"),
+                InlineKeyboardButton(text="回收礼包资金", callback_data=f"mgmt:staff:reclaim:{staff_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="查看邀请链接", callback_data=f"mgmt:staff:links_one:{staff_id}"),
+                InlineKeyboardButton(text="查看绩效统计", callback_data=f"mgmt:staff:stats_one:{staff_id}"),
+            ],
+            [InlineKeyboardButton(text=toggle_text, callback_data=f"mgmt:staff:toggle:{staff_id}")],
+            [InlineKeyboardButton(text="⬅️ 返回工作人员列表", callback_data="mgmt:staff:list:1")],
+        ]
+    )
+
+
+def build_staff_bot_select_keyboard(
+    bots: list[BotResponse],
+    *,
+    role: str,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"#{b.id} @{b.bot_username}",
+                callback_data=f"mgmt:staff:assign_bot:{role}:{b.id}",
+            )
+        ]
+        for b in bots
+    ]
+    rows.append([InlineKeyboardButton(text="⬅️ 返回工作人员管理", callback_data="mgmt:staff")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_staff_pick_for_bot_keyboard(
+    staff_items: list[StaffDetailResponse],
+    *,
+    role: str,
+    bot_id: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for st in staff_items:
+        label = st.first_name or f"TG {st.telegram_user_id}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"#{st.id} {label}",
+                    callback_data=f"mgmt:staff:assign_pick:{role}:{bot_id}:{st.id}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="⬅️ 返回工作人员管理", callback_data="mgmt:staff")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_confirm_staff_op_keyboard(confirm_data: str, *, staff_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ 确认执行", callback_data=confirm_data),
+                InlineKeyboardButton(text="❌ 取消", callback_data=f"mgmt:staff:detail:{staff_id}"),
+            ]
+        ]
+    )
 

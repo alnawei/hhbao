@@ -13,12 +13,19 @@ from app.core.exceptions import (
     IdempotencyConflictError,
     InsufficientBalanceError,
     NotFoundError,
+    PermissionDeniedError,
     ValidationError,
 )
 from app.models.enums import StaffFundRecordType
 from app.models.staff import StaffFundAccount, StaffFundRecord
 from app.repositories.audit_repository import AuditRepository
+from app.repositories.bot_repository import BotRepository
 from app.repositories.staff_fund_repository import StaffFundRepository
+from app.schemas.staff import (
+    StaffFundAccountSummary,
+    StaffFundRecordItem,
+    StaffFundRecordListResponse,
+)
 from app.utils.decimal_utils import TWO_PLACES, format_points, parse_decimal_amount
 
 
@@ -51,7 +58,12 @@ class StaffFundService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
         self._repo = StaffFundRepository(session)
+        self._bot_repo = BotRepository(session)
         self._audit_repo = AuditRepository(session)
+
+    async def _require_active_admin(self, operator_id: int) -> None:
+        if not await self._bot_repo.is_active_admin_user_id(operator_id):
+            raise PermissionDeniedError("Operator user is not an active platform administrator")
 
     async def _check_duplicate(
         self,
@@ -91,6 +103,7 @@ class StaffFundService:
         commit: bool = True,
     ) -> StaffFundOperationResult:
         """Allocate funds from platform administration into a staff gift fund account."""
+        await self._require_active_admin(operator_id)
         clean_key = _validate_key(idempotency_key)
         parsed = parse_decimal_amount(amount, field_name="amount")
         clean_reason = reason.strip() or "管理员划拨礼包资金"
@@ -524,4 +537,141 @@ class StaffFundService:
 
         await self._refresh_updated_at(account)
         return StaffFundOperationResult(record=rec, account=account, is_duplicate=False)
+
+    async def reclaim_funds(
+        self,
+        *,
+        staff_id: int,
+        amount: Decimal | str | int,
+        operator_id: int,
+        reason: str,
+        idempotency_key: str,
+        source_info: dict[str, Any] | None = None,
+        commit: bool = True,
+    ) -> StaffFundOperationResult:
+        """Reclaim available funds from a staff gift fund account (never touches frozen balance)."""
+        await self._require_active_admin(operator_id)
+        clean_key = _validate_key(idempotency_key)
+        parsed = parse_decimal_amount(amount, field_name="amount")
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise ValidationError("回收原因不能为空。")
+        staff = await self._repo.get_staff_by_id(staff_id)
+        if staff is None:
+            raise NotFoundError(f"Staff {staff_id} not found")
+
+        ledger_amount = (-parsed).quantize(TWO_PLACES)
+        account = await self._repo.get_account_for_update_by_staff_id(staff_id)
+        dup = await self._check_duplicate(
+            idempotency_key=clean_key,
+            fund_account_id=account.id,
+            record_type=StaffFundRecordType.ADMIN_RECLAIM,
+            expected_amount=ledger_amount,
+            account=account,
+        )
+        if dup is not None:
+            return dup
+
+        avail_before = Decimal(account.available_balance).quantize(TWO_PLACES)
+        frozen_before = Decimal(account.frozen_balance).quantize(TWO_PLACES)
+        if avail_before < parsed:
+            raise InsufficientBalanceError(
+                "工作人员礼包资金账户可用余额不足，严禁回收冻结资金。",
+                details={
+                    "available_balance": format_points(avail_before),
+                    "frozen_balance": format_points(frozen_before),
+                    "requested_amount": format_points(parsed),
+                },
+            )
+        avail_after = (avail_before - parsed).quantize(TWO_PLACES)
+        try:
+            account.available_balance = avail_after
+            rec = await self._repo.create_record(
+                record_no=_generate_record_no(),
+                idempotency_key=clean_key,
+                fund_account_id=account.id,
+                staff_id=staff_id,
+                operator_id=operator_id,
+                record_type=StaffFundRecordType.ADMIN_RECLAIM.value,
+                amount=ledger_amount,
+                available_before=avail_before,
+                available_after=avail_after,
+                frozen_before=frozen_before,
+                frozen_after=frozen_before,
+                reference_type="ADMIN_RECLAIM",
+                reference_id=staff_id,
+                reason=clean_reason,
+            )
+            await self._audit_repo.record(
+                action_type="STAFF_FUND_RECLAIM",
+                target_type="staff_fund_account",
+                target_id=account.id,
+                operator_id=operator_id,
+                before_data={"available_balance": format_points(avail_before)},
+                after_data={
+                    "available_balance": format_points(avail_after),
+                    "amount": format_points(ledger_amount),
+                    "record_id": rec.id,
+                    "reason": clean_reason,
+                },
+                source_info=source_info,
+            )
+            if commit:
+                await self._session.commit()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            raise IdempotencyConflictError("Duplicate staff fund idempotency_key") from exc
+        except Exception:
+            await self._session.rollback()
+            raise
+
+        await self._refresh_updated_at(account)
+        return StaffFundOperationResult(record=rec, account=account, is_duplicate=False)
+
+    async def get_account_summary(self, staff_id: int) -> StaffFundAccountSummary:
+        """Return 2-decimal summary of a staff member's independent gift fund account."""
+        staff = await self._repo.get_staff_by_id(staff_id)
+        if staff is None:
+            raise NotFoundError(f"Staff {staff_id} not found")
+        account = await self._repo.ensure_fund_account(staff_id)
+        await self._session.commit()
+        await self._refresh_updated_at(account)
+        avail = Decimal(account.available_balance).quantize(TWO_PLACES)
+        frozen = Decimal(account.frozen_balance).quantize(TWO_PLACES)
+        return StaffFundAccountSummary(
+            fund_account_id=account.id,
+            staff_id=staff_id,
+            available_balance=avail,
+            frozen_balance=frozen,
+            total_balance=(avail + frozen).quantize(TWO_PLACES),
+            updated_at=account.updated_at,
+        )
+
+    async def list_records(
+        self,
+        staff_id: int,
+        *,
+        record_type: StaffFundRecordType | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> StaffFundRecordListResponse:
+        if page < 1:
+            raise ValidationError("page must be >= 1")
+        if page_size < 1 or page_size > 100:
+            raise ValidationError("page_size must be between 1 and 100")
+        if await self._repo.get_staff_by_id(staff_id) is None:
+            raise NotFoundError(f"Staff {staff_id} not found")
+        rows, total = await self._repo.list_records(
+            staff_id,
+            record_type=record_type.value if record_type is not None else None,
+            page=page,
+            page_size=page_size,
+        )
+        return StaffFundRecordListResponse(
+            items=[StaffFundRecordItem.model_validate(r) for r in rows],
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
+
 

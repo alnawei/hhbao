@@ -70,6 +70,29 @@ def create_group_interaction_router() -> Router:
         bound_group: TelegramGroup | None = None,
     ) -> None:
         if message.chat.type == "private":
+            parts = (message.text or "").split(maxsplit=1)
+            payload = parts[1].strip() if len(parts) == 2 else ""
+            if payload and bot_id is not None and message.from_user is not None:
+                from app.services.invitation_service import InvitationService
+
+                async with session_factory() as session:
+                    try:
+                        res = await InvitationService(session).record_visit(
+                            invite_code=payload,
+                            telegram_user_id=message.from_user.id,
+                            username=message.from_user.username,
+                            first_name=message.from_user.first_name,
+                            last_name=message.from_user.last_name,
+                            bot_id=bot_id,
+                        )
+                    except AppError:
+                        await message.answer("邀请链接无效或已停用。")
+                        return
+                await message.answer(
+                    f"欢迎来到群组「{res.group_name}」积分红包互动！\n"
+                    "请在已绑定的 Telegram 群组中参与活动。"
+                )
+                return
             await message.answer("请在已绑定的 Telegram 群组中使用本互动 Bot。")
             return
         await _ensure_identified(message.from_user, session_factory, bot_id, bound_group)

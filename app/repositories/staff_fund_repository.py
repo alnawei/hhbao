@@ -114,3 +114,31 @@ class StaffFundRepository:
         self._session.add(record)
         await self._session.flush()
         return record
+
+    async def list_records(
+        self,
+        staff_id: int,
+        *,
+        record_type: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[StaffFundRecord], int]:
+        from sqlalchemy import func
+
+        filters = [StaffFundRecord.staff_id == staff_id]
+        if record_type is not None:
+            filters.append(StaffFundRecord.record_type == record_type)
+
+        count_stmt = select(func.count(StaffFundRecord.id)).where(*filters)
+        total = int((await self._session.execute(count_stmt)).scalar_one())
+
+        offset = (page - 1) * page_size
+        stmt = (
+            select(StaffFundRecord)
+            .where(*filters)
+            .order_by(StaffFundRecord.created_at.desc(), StaffFundRecord.id.desc())
+            .offset(offset)
+            .limit(page_size)
+        )
+        rows = list((await self._session.execute(stmt)).scalars().all())
+        return rows, total

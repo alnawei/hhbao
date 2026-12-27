@@ -30,6 +30,14 @@ from app.bots.management.keyboards import (
     build_packet_management_menu,
     build_round_detail_keyboard,
     build_round_list_keyboard,
+    build_staff_back_home_keyboard,
+    build_staff_bot_select_keyboard,
+    build_staff_detail_keyboard,
+    build_staff_list_keyboard,
+    build_staff_management_menu,
+    build_staff_pick_for_bot_keyboard,
+    build_staff_restricted_menu,
+    build_confirm_staff_op_keyboard,
     build_user_detail_keyboard,
     build_user_list_keyboard,
     build_user_management_menu,
@@ -40,6 +48,7 @@ from app.bots.management.keyboards import (
 from app.core.exceptions import AppError
 from app.models.enums import (
     AdminPermissionCode,
+    AssignmentRole,
     BotType,
     GroupPermissionCode,
     GroupRoleName,
@@ -47,17 +56,22 @@ from app.models.enums import (
     PacketType,
     PermissionEffect,
     RoundStatus,
+    StaffStatus,
     UserStatus,
 )
+from app.models.staff import StaffMember
 from app.schemas.group import GroupConfigUpdateRequest
 from app.schemas.user import UserDetailResponse
 from app.services.bot_service import BotService
 from app.services.claim_service import ClaimService
 from app.services.group_service import GroupService
+from app.services.invitation_service import InvitationService
 from app.services.packet_service import PacketService
 from app.services.permission_service import PermissionService
 from app.services.point_service import PointService
 from app.services.round_service import RoundService
+from app.services.staff_fund_service import StaffFundService
+from app.services.staff_service import StaffService
 from app.services.user_service import UserService
 from app.utils.decimal_utils import TWO_PLACES, format_points, parse_decimal_amount
 
@@ -97,6 +111,16 @@ class UserUnfreezeStates(StatesGroup):
 class WelfarePacketStates(StatesGroup):
     waiting_amount = State()
     waiting_count = State()
+    confirming = State()
+
+
+class AddStaffStates(StatesGroup):
+    waiting_telegram_id = State()
+
+
+class StaffFundOpStates(StatesGroup):
+    waiting_amount = State()
+    waiting_reason = State()
     confirming = State()
 
 
@@ -143,6 +167,26 @@ def create_management_router() -> Router:
                 )
             return admin_user_id
 
+    async def _require_active_staff(
+        tg_user: TgUser | int | None,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> StaffMember | None:
+        if tg_user is None:
+            return None
+        telegram_user_id = tg_user if isinstance(tg_user, int) else tg_user.id
+        async with session_factory() as session:
+            staff = await StaffService(session).resolve_active_staff_by_telegram_id(
+                telegram_user_id
+            )
+            if staff is not None and not isinstance(tg_user, int):
+                await UserService(session).identify_or_create_user(
+                    telegram_user_id=tg_user.id,
+                    username=tg_user.username,
+                    first_name=tg_user.first_name,
+                    last_name=tg_user.last_name,
+                )
+            return staff
+
     @router.message(Command("start", "menu"))
     async def cmd_start(
         message: Message,
@@ -152,11 +196,19 @@ def create_management_router() -> Router:
         if message.chat.type != "private":
             return
         admin_user_id = await _require_admin_user_id(message.from_user, session_factory)
-        if admin_user_id is None:
-            await message.answer("无权限访问管理后台。")
+        if admin_user_id is not None:
+            await state.clear()
+            await message.answer("🏠 管理后台", reply_markup=build_management_main_menu())
             return
-        await state.clear()
-        await message.answer("🏠 管理后台", reply_markup=build_management_main_menu())
+        staff = await _require_active_staff(message.from_user, session_factory)
+        if staff is not None:
+            await state.clear()
+            await message.answer(
+                "👨‍💼 工作人员工作台（受限菜单）\n仅可访问您已授权群组的数据、专属邀请链接与个人礼包资金账户。",
+                reply_markup=build_staff_restricted_menu(),
+            )
+            return
+        await message.answer("无权限访问管理后台。")
 
     @router.callback_query(F.data == "mgmt:home")
     async def cb_home(
@@ -1247,15 +1299,32 @@ def create_management_router() -> Router:
         async with session_factory() as session:
             try:
                 g = await GroupService(session).get_group(group_id)
+                overview = (
+                    await StaffService(session).get_bot_staff_overview(g.interaction_bot_id)
+                    if g.interaction_bot_id is not None
+                    else None
+                )
             except AppError as exc:
                 await callback.answer(exc.message, show_alert=True)
                 return
         bot_label = f"@{g.interaction_bot_username}" if g.interaction_bot_username else "未绑定"
+        primary_label = (
+            overview.primary_staff.staff_display_name
+            if overview is not None and overview.primary_staff is not None
+            else "未分配"
+        )
+        assistants_label = (
+            f"{len(overview.assistants)}/{overview.max_assistants_per_bot}"
+            if overview is not None
+            else "0/5"
+        )
         text = (
             "🏘 群组信息\n\n"
             f"群组名称：{g.group_name}\n"
             f"Chat ID：{g.telegram_chat_id}\n"
             f"互动 Bot：{bot_label}\n"
+            f"主要负责人：{primary_label}\n"
+            f"协助人员：{assistants_label}\n"
             f"配置版本：v{g.config_version}\n"
             f"当前状态：{g.status.value}"
         )
@@ -1907,10 +1976,668 @@ def create_management_router() -> Router:
             )
         await callback.answer("已提前锁定。")
 
+    # ------------------------------------------------------------------ #
+    # Phase 6: Restricted Staff Menu (strictly scoped to own staff/groups)
+    # ------------------------------------------------------------------ #
+    @router.callback_query(F.data == "staff:home")
+    async def cb_staff_home(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        staff = await _require_active_staff(callback.from_user, session_factory)
+        if staff is None:
+            await callback.answer("无权限访问工作人员菜单。", show_alert=True)
+            return
+        await state.clear()
+        if callback.message is not None:
+            await callback.message.answer(
+                "👨‍💼 工作人员工作台（受限菜单）\n仅可访问您已授权群组的数据、专属邀请链接与个人礼包资金账户。",
+                reply_markup=build_staff_restricted_menu(),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "staff:fund")
+    async def cb_staff_fund(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        staff = await _require_active_staff(callback.from_user, session_factory)
+        if staff is None:
+            await callback.answer("无权限访问工作人员菜单。", show_alert=True)
+            return
+        async with session_factory() as session:
+            summary = await StaffService(session).get_staff_fund_summary(
+                staff.id, actor_user_id=staff.user_id
+            )
+            recs = await StaffService(session).list_staff_fund_records(
+                staff.id, actor_user_id=staff.user_id, page=1, page_size=5
+            )
+        lines = [
+            "💰 我的礼包资金账户",
+            f"可用余额：{format_points(summary.available_balance)}",
+            f"冻结余额：{format_points(summary.frozen_balance)}",
+            f"账户总额：{format_points(summary.total_balance)}",
+            "",
+            "最近 5 条流水：",
+        ]
+        if not recs.items:
+            lines.append("暂无流水。")
+        else:
+            for item in recs.items:
+                sign = "+" if item.amount > 0 else ""
+                lines.append(
+                    f"• [{item.record_type.value}] {sign}{format_points(item.amount)} "
+                    f"| 可用：{format_points(item.available_after)}"
+                )
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_staff_back_home_keyboard()
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "staff:invites")
+    async def cb_staff_invites(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        staff = await _require_active_staff(callback.from_user, session_factory)
+        if staff is None:
+            await callback.answer("无权限访问工作人员菜单。", show_alert=True)
+            return
+        async with session_factory() as session:
+            res = await InvitationService(session).list_links(
+                actor_user_id=staff.user_id,
+                staff_id=staff.id,
+                ensure_for_staff=True,
+                page=1,
+                page_size=20,
+            )
+        lines = ["🔗 我的专属邀请链接（按授权群组隔离）"]
+        if not res.items:
+            lines.append("暂未分配有效绑定群组的互动 Bot。")
+        else:
+            for item in res.items:
+                lines.append(
+                    f"• {item.group_name}（@{item.bot_username}）\n"
+                    f"  链接：{item.deep_link_url}\n"
+                    f"  访问：{item.visits_count} | 新增归属：{item.attributions_count}"
+                )
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_staff_back_home_keyboard()
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "staff:stats")
+    async def cb_staff_stats(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        staff = await _require_active_staff(callback.from_user, session_factory)
+        if staff is None:
+            await callback.answer("无权限访问工作人员菜单。", show_alert=True)
+            return
+        async with session_factory() as session:
+            st = await StaffService(session).get_staff_statistics(
+                staff_id=staff.id,
+                actor_user_id=staff.user_id,
+                sync_snapshot=True,
+            )
+        lines = [
+            "📊 我的群组运营统计（仅限授权范围）",
+            f"邀请访问：{st.total_invite_visits} | 有效新增：{st.total_new_users}",
+            f"互动活跃：{st.total_interaction_active_users} | 服务活跃：{st.total_service_active_users}",
+            f"红包数量：{st.total_packets} | 参与人数：{st.total_packet_participants}",
+        ]
+        for g in st.groups:
+            lines.append(
+                f"• {g.group_name}：访问 {g.invite_visits_count} / 新增 {g.new_users_count} "
+                f"/ 互动活跃 {g.interaction_active_users_count} / 服务活跃 {g.service_active_users_count} "
+                f"/ 红包 {g.packets_count}"
+            )
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_staff_back_home_keyboard()
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "staff:reviews")
+    async def cb_staff_reviews(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        staff = await _require_active_staff(callback.from_user, session_factory)
+        if staff is None:
+            await callback.answer("无权限访问工作人员菜单。", show_alert=True)
+            return
+        async with session_factory() as session:
+            res = await StaffService(session).list_reward_reviews(
+                actor_user_id=staff.user_id,
+                staff_id=staff.id,
+                page=1,
+                page_size=10,
+            )
+        lines = ["📝 我的奖励人工审核记录（无自动分佣）"]
+        if not res.items:
+            lines.append("暂无审核记录。")
+        else:
+            for r in res.items:
+                lines.append(
+                    f"• #{r.id} {r.period_start}~{r.period_end} | "
+                    f"建议积分：{format_points(r.reward_points)} | 状态：{r.review_status.value}"
+                )
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_staff_back_home_keyboard()
+            )
+        await callback.answer()
+
+    # ------------------------------------------------------------------ #
+    # Phase 6: Admin Staff Management (BOT_FLOW.md §2.6)
+    # ------------------------------------------------------------------ #
+    @router.callback_query(F.data == "mgmt:staff")
+    async def cb_mgmt_staff_menu(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        await state.clear()
+        if callback.message is not None:
+            await callback.message.answer(
+                "👨‍💼 工作人员管理", reply_markup=build_staff_management_menu()
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:staff:list:"))
+    async def cb_mgmt_staff_list(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            page = max(int((callback.data or "").split(":")[3]), 1)
+        except (IndexError, ValueError):
+            await callback.answer("无效的页码。", show_alert=True)
+            return
+        async with session_factory() as session:
+            res = await StaffService(session).list_staff(
+                operator_id=admin_user_id, page=page, page_size=PAGE_SIZE
+            )
+        total_pages = max(ceil(res.total / PAGE_SIZE), 1)
+        lines = [f"📋 工作人员列表（第 {page}/{total_pages} 页，共 {res.total} 名）"]
+        if not res.items:
+            lines.append("暂无工作人员记录。")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines),
+                reply_markup=build_staff_list_keyboard(
+                    staff_items=res.items, page=page, total_pages=total_pages
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:staff:add")
+    async def cb_mgmt_staff_add_start(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        await state.clear()
+        await state.set_state(AddStaffStates.waiting_telegram_id)
+        if callback.message is not None:
+            await callback.message.answer("请输入要设为工作人员的用户 Telegram ID：")
+        await callback.answer()
+
+    @router.message(AddStaffStates.waiting_telegram_id)
+    async def msg_mgmt_staff_add_tgid(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+        bot_id: int | None = None,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        admin_user_id = await _require_admin_user_id(message.from_user, session_factory)
+        if admin_user_id is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        raw = (message.text or "").strip()
+        if not raw.isascii() or not raw.isdigit() or int(raw) <= 0:
+            await message.answer("请输入有效的正整数 Telegram ID：")
+            return
+        await state.clear()
+        async with session_factory() as session:
+            try:
+                st = await StaffService(session).add_staff(
+                    operator_id=admin_user_id,
+                    telegram_user_id=int(raw),
+                    source_info={"channel": "management_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                await message.answer(
+                    f"❌ 添加失败：{exc.message}", reply_markup=build_staff_management_menu()
+                )
+                return
+        await message.answer(
+            f"✅ 工作人员 #{st.id}（TG {st.telegram_user_id}）已就绪。\n"
+            f"礼包资金可用余额：{format_points(st.fund_account.available_balance)}",
+            reply_markup=build_staff_detail_keyboard(
+                st.id, is_active=(st.staff_status == StaffStatus.ACTIVE)
+            ),
+        )
+
+    @router.callback_query(F.data.startswith("mgmt:staff:detail:"))
+    async def cb_mgmt_staff_detail(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            staff_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的工作人员 ID。", show_alert=True)
+            return
+        await state.clear()
+        async with session_factory() as session:
+            try:
+                st = await StaffService(session).get_staff_detail(
+                    staff_id, actor_user_id=admin_user_id
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        assign_lines = (
+            [
+                f"  • @{a.bot_username} ({a.assignment_role.value}) → {a.group_name or '未绑群'}"
+                for a in st.assignments
+            ]
+            if st.assignments
+            else ["  暂无分配"]
+        )
+        text = (
+            f"👨‍💼 工作人员详情 #{st.id}\n\n"
+            f"Telegram ID：{st.telegram_user_id}\n"
+            f"姓名：{st.first_name or '未设置'}\n"
+            f"状态：{st.staff_status.value}\n"
+            f"礼包资金可用：{format_points(st.fund_account.available_balance)}\n"
+            f"礼包资金冻结：{format_points(st.fund_account.frozen_balance)}\n"
+            "已分配 Bot：\n" + "\n".join(assign_lines)
+        )
+        if callback.message is not None:
+            await callback.message.answer(
+                text,
+                reply_markup=build_staff_detail_keyboard(
+                    st.id, is_active=(st.staff_status == StaffStatus.ACTIVE)
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:staff:toggle:"))
+    async def cb_mgmt_staff_toggle(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            staff_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的工作人员 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            svc = StaffService(session)
+            try:
+                cur = await svc.get_staff_detail(staff_id, actor_user_id=admin_user_id)
+                next_status = (
+                    StaffStatus.INACTIVE
+                    if cur.staff_status == StaffStatus.ACTIVE
+                    else StaffStatus.ACTIVE
+                )
+                updated = await svc.update_staff_status(
+                    staff_id=staff_id,
+                    staff_status=next_status,
+                    operator_id=admin_user_id,
+                    source_info={"channel": "management_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 工作人员 #{updated.id} 状态已更新为：{updated.staff_status.value}",
+                reply_markup=build_staff_detail_keyboard(
+                    updated.id, is_active=(updated.staff_status == StaffStatus.ACTIVE)
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(
+        F.data.startswith("mgmt:staff:alloc:") | F.data.startswith("mgmt:staff:reclaim:")
+    )
+    async def cb_mgmt_staff_fund_start(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        parts = (callback.data or "").split(":")
+        op = parts[2]  # alloc | reclaim
+        try:
+            staff_id = int(parts[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的工作人员 ID。", show_alert=True)
+            return
+        await state.clear()
+        await state.update_data(staff_id=staff_id, fund_op=op)
+        await state.set_state(StaffFundOpStates.waiting_amount)
+        label = "划拨" if op == "alloc" else "回收（仅限可用余额）"
+        if callback.message is not None:
+            await callback.message.answer(
+                f"请输入工作人员 #{staff_id} 礼包资金{label}金额（大于 0，最多两位小数）："
+            )
+        await callback.answer()
+
+    @router.message(StaffFundOpStates.waiting_amount)
+    async def msg_mgmt_staff_fund_amount(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        if await _require_admin_user_id(message.from_user, session_factory) is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        try:
+            parsed = parse_decimal_amount(message.text or "", field_name="金额")
+        except AppError as exc:
+            await message.answer(f"金额无效：{exc.message}，请重新输入：")
+            return
+        await state.update_data(amount=format_points(parsed))
+        await state.set_state(StaffFundOpStates.waiting_reason)
+        await message.answer("请输入操作原因（必填）：")
+
+    @router.message(StaffFundOpStates.waiting_reason)
+    async def msg_mgmt_staff_fund_reason(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        if await _require_admin_user_id(message.from_user, session_factory) is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        reason = (message.text or "").strip()
+        if not reason:
+            await message.answer("操作原因不能为空，请重新输入：")
+            return
+        data = await state.get_data()
+        staff_id = int(data["staff_id"])
+        op = str(data["fund_op"])
+        amount = str(data["amount"])
+        token = secrets.token_hex(8)
+        await state.update_data(reason=reason, confirm_token=token)
+        await state.set_state(StaffFundOpStates.confirming)
+        label = "划拨" if op == "alloc" else "回收"
+        await message.answer(
+            f"💰 工作人员 #{staff_id} 礼包资金{label}预览\n金额：{amount}\n原因：{reason}\n请确认：",
+            reply_markup=build_confirm_staff_op_keyboard(
+                f"mgmt:staff:fund_confirm:{token}", staff_id=staff_id
+            ),
+        )
+
+    @router.callback_query(F.data.startswith("mgmt:staff:fund_confirm:"))
+    async def cb_mgmt_staff_fund_confirm(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+        bot_id: int | None = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        token = (callback.data or "").split(":")[3]
+        data = await state.get_data()
+        if data.get("confirm_token") != token:
+            await callback.answer("该操作已处理或已取消。", show_alert=True)
+            return
+        staff_id = int(data["staff_id"])
+        op = str(data["fund_op"])
+        amount = Decimal(str(data["amount"])).quantize(TWO_PLACES)
+        reason = str(data["reason"])
+        await state.clear()
+        async with session_factory() as session:
+            svc = StaffFundService(session)
+            try:
+                if op == "alloc":
+                    res = await svc.allocate_funds(
+                        staff_id=staff_id,
+                        amount=amount,
+                        operator_id=admin_user_id,
+                        reason=reason,
+                        idempotency_key=f"bot_staff_alloc:{token}",
+                        source_info={"channel": "management_bot", "bot_id": bot_id},
+                    )
+                else:
+                    res = await svc.reclaim_funds(
+                        staff_id=staff_id,
+                        amount=amount,
+                        operator_id=admin_user_id,
+                        reason=reason,
+                        idempotency_key=f"bot_staff_reclaim:{token}",
+                        source_info={"channel": "management_bot", "bot_id": bot_id},
+                    )
+            except AppError as exc:
+                if callback.message is not None:
+                    await callback.message.answer(
+                        f"❌ 操作失败：{exc.message}",
+                        reply_markup=build_staff_detail_keyboard(staff_id, is_active=True),
+                    )
+                await callback.answer()
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 操作成功（流水号：{res.record.record_no}）\n"
+                f"当前可用余额：{format_points(res.account.available_balance)}\n"
+                f"当前冻结余额：{format_points(res.account.frozen_balance)}",
+                reply_markup=build_staff_detail_keyboard(staff_id, is_active=True),
+            )
+        await callback.answer()
+
+    @router.callback_query(
+        F.data.in_({"mgmt:staff:assign:primary", "mgmt:staff:assign:assistant"})
+    )
+    async def cb_mgmt_staff_assign_start(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        role = (callback.data or "").split(":")[3]
+        async with session_factory() as session:
+            bots = await BotService(session).list_bots(bot_type=BotType.GROUP_INTERACTION)
+        if not bots:
+            await callback.answer("暂无群互动 Bot。", show_alert=True)
+            return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"请选择要分配{'主要负责人' if role == 'primary' else '协助人员'}的群互动 Bot：",
+                reply_markup=build_staff_bot_select_keyboard(bots, role=role),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:staff:assign_bot:"))
+    async def cb_mgmt_staff_assign_bot(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        parts = (callback.data or "").split(":")
+        role = parts[3]
+        bot_id = int(parts[4])
+        async with session_factory() as session:
+            res = await StaffService(session).list_staff(
+                operator_id=admin_user_id, status=StaffStatus.ACTIVE, page=1, page_size=20
+            )
+        if not res.items:
+            await callback.answer("暂无有效工作人员。", show_alert=True)
+            return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"请选择要分配至 Bot #{bot_id} 的工作人员：",
+                reply_markup=build_staff_pick_for_bot_keyboard(
+                    res.items, role=role, bot_id=bot_id
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:staff:assign_pick:"))
+    async def cb_mgmt_staff_assign_pick(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        parts = (callback.data or "").split(":")
+        role_str = parts[3]
+        target_bot_id = int(parts[4])
+        staff_id = int(parts[5])
+        role = (
+            AssignmentRole.PRIMARY if role_str == "primary" else AssignmentRole.ASSISTANT
+        )
+        async with session_factory() as session:
+            try:
+                item = await StaffService(session).assign_bot_staff(
+                    bot_id=target_bot_id,
+                    staff_id=staff_id,
+                    assignment_role=role,
+                    operator_id=admin_user_id,
+                    source_info={"channel": "management_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 分配成功：@{item.bot_username} ← {item.staff_display_name}（{item.assignment_role.value}）",
+                reply_markup=build_staff_management_menu(),
+            )
+        await callback.answer()
+
+    @router.callback_query(
+        F.data.startswith("mgmt:staff:invites:") | F.data.startswith("mgmt:staff:links_one:")
+    )
+    async def cb_mgmt_staff_invites(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        parts = (callback.data or "").split(":")
+        staff_filter: int | None = int(parts[3]) if parts[2] == "links_one" else None
+        page = 1 if staff_filter is not None else max(int(parts[3]), 1)
+        async with session_factory() as session:
+            res = await InvitationService(session).list_links(
+                actor_user_id=admin_user_id,
+                staff_id=staff_filter,
+                page=page,
+                page_size=PAGE_SIZE,
+            )
+        lines = [f"🔗 邀请链接列表（共 {res.total} 条）"]
+        if not res.items:
+            lines.append("暂无邀请链接。")
+        else:
+            for item in res.items:
+                lines.append(
+                    f"• 工作人员 #{item.staff_id} | {item.group_name}\n"
+                    f"  {item.deep_link_url} | 访问 {item.visits_count} / 新增 {item.attributions_count}"
+                )
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_staff_management_menu()
+            )
+        await callback.answer()
+
+    @router.callback_query(
+        F.data.startswith("mgmt:staff:stats:") | F.data.startswith("mgmt:staff:stats_one:")
+    )
+    async def cb_mgmt_staff_stats(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        parts = (callback.data or "").split(":")
+        async with session_factory() as session:
+            svc = StaffService(session)
+            if parts[2] == "stats_one":
+                staff_id = int(parts[3])
+                st = await svc.get_staff_statistics(
+                    staff_id=staff_id, actor_user_id=admin_user_id
+                )
+                text = (
+                    f"📊 工作人员 #{staff_id} 绩效统计\n"
+                    f"邀请访问：{st.total_invite_visits} | 有效新增：{st.total_new_users}\n"
+                    f"互动活跃：{st.total_interaction_active_users} | 服务活跃：{st.total_service_active_users}\n"
+                    f"红包数量：{st.total_packets} | 参与人数：{st.total_packet_participants}"
+                )
+            else:
+                listing = await svc.list_staff(operator_id=admin_user_id, page=1, page_size=5)
+                lines = ["📊 工作人员绩效概览"]
+                if not listing.items:
+                    lines.append("暂无工作人员。")
+                for item in listing.items:
+                    st = await svc.get_staff_statistics(
+                        staff_id=item.id, actor_user_id=admin_user_id
+                    )
+                    lines.append(
+                        f"• #{item.id} {item.first_name or item.telegram_user_id} | "
+                        f"访问 {st.total_invite_visits} / 新增 {st.total_new_users} / "
+                        f"活跃 {st.total_active_users} / 红包 {st.total_packets}"
+                    )
+                text = "\n".join(lines)
+        if callback.message is not None:
+            await callback.message.answer(text, reply_markup=build_staff_management_menu())
+        await callback.answer()
+
     @router.callback_query(
         F.data.in_(
             {
-                "mgmt:staff",
                 "mgmt:stats",
                 "mgmt:settings",
                 "mgmt:audit",
