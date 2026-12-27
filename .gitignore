@@ -23,6 +23,9 @@ htmlcov/
 logs/
 postgres_data/
 redis_data/
+backups/
+*.dump
+*.dump.sha256
 
 # IDE / OS
 .vscode/

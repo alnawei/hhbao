@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -56,6 +56,34 @@ class Settings(BaseSettings):
         if normalized != "UTC":
             raise ValueError("default_timezone must be UTC per DATABASE.md")
         return "UTC"
+
+    @model_validator(mode="after")
+    def validate_production_guards(self) -> "Settings":
+        if self.app_env != "production":
+            return self
+
+        api_key = self.api_secret_key.strip()
+        if not api_key or "CHANGE_ME" in api_key.upper() or len(api_key) < 16:
+            raise ValueError(
+                "production requires api_secret_key to be non-placeholder and at least 16 characters"
+            )
+
+        enc_key = self.token_encryption_key.strip()
+        if not enc_key or "CHANGE_ME" in enc_key.upper():
+            raise ValueError(
+                "production requires a real Fernet token_encryption_key"
+            )
+        from app.core.security import TokenCipher
+
+        TokenCipher(enc_key)
+
+        if self.bot_run_mode == "webhook":
+            webhook_url = self.webhook_base_url.strip()
+            if not webhook_url.startswith("https://"):
+                raise ValueError(
+                    "production webhook mode requires webhook_base_url starting with https://"
+                )
+        return self
 
 
 @lru_cache(maxsize=1)

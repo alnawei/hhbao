@@ -7,6 +7,7 @@ from app.api.deps import (
     get_user_service,
     require_api_key,
     require_idempotency_key,
+    require_operator_id,
     require_telegram_user_id,
     resolve_actor_user_id,
 )
@@ -134,6 +135,7 @@ async def decline_next_round(
 @router.post("/{round_id}/expire", response_model=RoundExpireResponse)
 async def expire_round(
     round_id: int,
+    _operator_id: int = Depends(require_operator_id),
     round_service: RoundService = Depends(get_round_service),
 ) -> RoundExpireResponse:
     return await round_service.expire_round(round_id)
