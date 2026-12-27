@@ -7,9 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bots.manager import BotManager
 from app.core.database import get_db_session
-from app.core.exceptions import AuthenticationError, PermissionDeniedError
+from app.core.exceptions import AuthenticationError, PermissionDeniedError, ValidationError
 from app.services.bot_service import BotService
 from app.services.group_service import GroupService
+from app.services.permission_service import PermissionService
+from app.services.point_service import PointService
+from app.services.user_service import UserService
 
 
 async def require_api_key(
@@ -47,6 +50,31 @@ def get_group_service(
     return GroupService(session)
 
 
+def get_permission_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> PermissionService:
+    """Construct a PermissionService bound to the request session."""
+    return PermissionService(session)
+
+
+def get_user_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> UserService:
+    """Construct a UserService bound to the request session."""
+    return UserService(session)
+
+
+def get_point_service(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> PointService:
+    """Construct a PointService wired with BotManager as best-effort user notifier."""
+    return PointService(
+        session,
+        notifier=getattr(request.app.state, "bot_manager", None),
+    )
+
+
 async def get_optional_operator_id(
     x_operator_user_id: int | None = Header(default=None, alias="X-Operator-User-Id"),
     bot_service: BotService = Depends(get_bot_service),
@@ -57,3 +85,36 @@ async def get_optional_operator_id(
     if not await bot_service.is_active_admin_user_id(x_operator_user_id):
         raise PermissionDeniedError("Operator user is not an active platform administrator")
     return x_operator_user_id
+
+
+async def require_operator_id(
+    x_operator_user_id: int | None = Header(default=None, alias="X-Operator-User-Id"),
+    bot_service: BotService = Depends(get_bot_service),
+) -> int:
+    """Require X-Operator-User-Id identifying an active platform administrator."""
+    if x_operator_user_id is None:
+        raise AuthenticationError("Missing required X-Operator-User-Id header")
+    if not await bot_service.is_active_admin_user_id(x_operator_user_id):
+        raise PermissionDeniedError("Operator user is not an active platform administrator")
+    return x_operator_user_id
+
+
+async def require_telegram_user_id(
+    x_telegram_user_id: int | None = Header(default=None, alias="X-Telegram-User-Id"),
+) -> int:
+    """Require X-Telegram-User-Id header for read-only self-service endpoints."""
+    if x_telegram_user_id is None or x_telegram_user_id <= 0:
+        raise AuthenticationError("Missing or invalid X-Telegram-User-Id header")
+    return x_telegram_user_id
+
+
+async def require_idempotency_key(
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+) -> str:
+    """Require non-blank X-Idempotency-Key header for mutating point API calls."""
+    if x_idempotency_key is None or not x_idempotency_key.strip():
+        raise ValidationError("Missing required X-Idempotency-Key header")
+    clean = x_idempotency_key.strip()
+    if len(clean) > 100:
+        raise ValidationError("X-Idempotency-Key must be at most 100 characters")
+    return clean

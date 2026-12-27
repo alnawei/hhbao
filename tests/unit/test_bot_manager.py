@@ -312,8 +312,11 @@ async def test_four_bots_concurrent_isolation_guards_and_stop(
             user_answers = [
                 c for c in sessions_by_token[t_user].calls if isinstance(c, AnswerCallbackQuery)
             ]
+            user_messages = [
+                c for c in sessions_by_token[t_user].calls if isinstance(c, SendMessage)
+            ]
             assert len(user_answers) == 2
-            assert "Phase 3" in (user_answers[0].text or "")
+            assert any("我的积分" in m.text and "可用积分：0.00" in m.text for m in user_messages)
             assert "重复提交" in (user_answers[1].text or "")
             await redis_client.delete(f"hhbao:cb_dedup:{user_bot.id}:{dup_cb_id}")
 

@@ -2,7 +2,13 @@
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.api.deps import get_group_service, get_optional_operator_id, require_api_key
+from app.api.deps import (
+    get_group_service,
+    get_optional_operator_id,
+    get_permission_service,
+    require_api_key,
+    require_operator_id,
+)
 from app.models.enums import GroupStatus
 from app.schemas.group import (
     GroupBindBotRequest,
@@ -11,7 +17,9 @@ from app.schemas.group import (
     GroupCreateRequest,
     GroupResponse,
 )
+from app.schemas.point import GroupPermissionResponse, GroupPermissionSetRequest
 from app.services.group_service import GroupService
+from app.services.permission_service import PermissionService
 
 router = APIRouter(
     prefix="/api/v1/groups",
@@ -96,3 +104,33 @@ async def update_group_config(
         payload=payload,
         operator_id=operator_id,
     )
+
+
+@router.get("/{group_id}/permissions", response_model=list[GroupPermissionResponse])
+async def list_group_permissions(
+    group_id: int,
+    _operator_id: int = Depends(require_operator_id),
+    permission_service: PermissionService = Depends(get_permission_service),
+) -> list[GroupPermissionResponse]:
+    rows = await permission_service.list_group_permissions(group_id)
+    return [GroupPermissionResponse.model_validate(row) for row in rows]
+
+
+@router.put("/{group_id}/permissions", response_model=GroupPermissionResponse)
+async def set_group_permission(
+    group_id: int,
+    payload: GroupPermissionSetRequest,
+    operator_id: int = Depends(require_operator_id),
+    permission_service: PermissionService = Depends(get_permission_service),
+) -> GroupPermissionResponse:
+    row = await permission_service.set_group_permission(
+        group_id=group_id,
+        permission_code=payload.permission_code,
+        effect=payload.effect,
+        operator_id=operator_id,
+        role_name=payload.role_name,
+        user_id=payload.user_id,
+        source_info={"channel": "rest_api"},
+    )
+    return GroupPermissionResponse.model_validate(row)
+

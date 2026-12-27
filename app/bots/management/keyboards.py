@@ -2,6 +2,8 @@
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from app.schemas.user import UserDetailResponse
+
 
 def build_management_main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -61,3 +63,121 @@ def build_group_management_menu() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="⬅️ 返回主菜单", callback_data="mgmt:home")],
         ]
     )
+
+
+def build_user_management_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔍 搜索用户", callback_data="mgmt:users:search"),
+                InlineKeyboardButton(text="📋 用户列表", callback_data="mgmt:users:list:1"),
+            ],
+            [
+                InlineKeyboardButton(text="💰 积分管理", callback_data="mgmt:users:points_help"),
+                InlineKeyboardButton(text="🔒 冻结管理", callback_data="mgmt:users:frozen:1"),
+            ],
+            [
+                InlineKeyboardButton(text="📊 用户统计", callback_data="mgmt:users:stats"),
+            ],
+            [InlineKeyboardButton(text="⬅️ 返回主菜单", callback_data="mgmt:home")],
+        ]
+    )
+
+
+def build_user_list_keyboard(
+    *,
+    users: list[UserDetailResponse],
+    callback_prefix: str,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for u in users:
+        label = u.first_name or (f"@{u.username}" if u.username else f"ID {u.telegram_user_id}")
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"#{u.id} {label} ({u.telegram_user_id})",
+                    callback_data=f"mgmt:user:detail:{u.id}",
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav.append(
+            InlineKeyboardButton(
+                text="⬅️ 上一页", callback_data=f"{callback_prefix}:{page - 1}"
+            )
+        )
+    if page < total_pages:
+        nav.append(
+            InlineKeyboardButton(
+                text="下一页 ➡️", callback_data=f"{callback_prefix}:{page + 1}"
+            )
+        )
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="⬅️ 返回用户管理", callback_data="mgmt:users")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_user_detail_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="发放积分", callback_data=f"mgmt:user:grant:{user_id}"),
+                InlineKeyboardButton(text="扣除积分", callback_data=f"mgmt:user:deduct:{user_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="冻结账户", callback_data=f"mgmt:user:freeze:{user_id}"),
+                InlineKeyboardButton(text="解除冻结", callback_data=f"mgmt:user:unfreeze:{user_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="查看流水", callback_data=f"mgmt:user:tx:{user_id}:1"),
+                InlineKeyboardButton(
+                    text="查看红包记录", callback_data=f"mgmt:user:packets:{user_id}:1"
+                ),
+            ],
+            [InlineKeyboardButton(text="⬅️ 返回用户管理", callback_data="mgmt:users")],
+        ]
+    )
+
+
+def build_confirm_operation_keyboard(confirm_data: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ 确认执行", callback_data=confirm_data),
+                InlineKeyboardButton(text="❌ 取消", callback_data="mgmt:user:op_cancel"),
+            ]
+        ]
+    )
+
+
+def build_user_records_pagination_keyboard(
+    *,
+    callback_prefix: str,
+    user_id: int,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    nav: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav.append(
+            InlineKeyboardButton(
+                text="⬅️ 上一页", callback_data=f"{callback_prefix}:{user_id}:{page - 1}"
+            )
+        )
+    if page < total_pages:
+        nav.append(
+            InlineKeyboardButton(
+                text="下一页 ➡️", callback_data=f"{callback_prefix}:{user_id}:{page + 1}"
+            )
+        )
+    if nav:
+        rows.append(nav)
+    rows.append(
+        [InlineKeyboardButton(text="⬅️ 返回用户详情", callback_data=f"mgmt:user:detail:{user_id}")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)

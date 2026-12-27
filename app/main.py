@@ -9,6 +9,8 @@ from fastapi.responses import JSONResponse
 
 from app.api import bots as bots_api
 from app.api import groups as groups_api
+from app.api import points as points_api
+from app.api import users as users_api
 from app.api import webhooks as webhooks_api
 from app.bots.manager import BotManager
 from app.bots.telegram_client import AiogramTokenVerifier
@@ -81,12 +83,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=active_settings.app_name,
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
     )
     register_exception_handlers(app)
     app.include_router(bots_api.router)
     app.include_router(groups_api.router)
+    app.include_router(users_api.router)
+    app.include_router(points_api.router)
     app.include_router(webhooks_api.router)
 
     @app.get("/health", tags=["system"])

@@ -363,3 +363,37 @@ class BotManager:
             last_heartbeat_at=now,
             clear_error=True,
         )
+
+    async def notify_user(self, telegram_user_id: int, text: str) -> bool:
+        """Send best-effort private notification via running USER_SERVICE or MANAGEMENT Bot."""
+        target: ManagedBotInstance | None = None
+        for preferred_type in (BotType.USER_SERVICE, BotType.MANAGEMENT):
+            for inst in self._instances.values():
+                if (
+                    inst.bot_type == preferred_type
+                    and inst.runtime_status == BotRuntimeStatus.RUNNING
+                ):
+                    target = inst
+                    break
+            if target is not None:
+                break
+
+        if target is None:
+            logger.debug(
+                "bot_notify_user_skipped_no_running_bot",
+                telegram_user_id=telegram_user_id,
+            )
+            return False
+
+        try:
+            await target.bot.send_message(chat_id=telegram_user_id, text=text)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "bot_notify_user_failed",
+                bot_id=target.bot_id,
+                telegram_user_id=telegram_user_id,
+                error_type=type(exc).__name__,
+            )
+            return False
+
