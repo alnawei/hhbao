@@ -17,18 +17,41 @@ from app.bots.management.keyboards import (
     build_bot_management_menu,
     build_confirm_add_bot_keyboard,
     build_confirm_operation_keyboard,
+    build_confirm_welfare_keyboard,
+    build_group_config_keyboard,
+    build_group_detail_keyboard,
+    build_group_list_keyboard,
     build_group_management_menu,
+    build_group_permissions_keyboard,
     build_management_main_menu,
+    build_packet_claims_pagination_keyboard,
+    build_packet_detail_keyboard,
+    build_packet_list_keyboard,
+    build_packet_management_menu,
     build_user_detail_keyboard,
     build_user_list_keyboard,
     build_user_management_menu,
     build_user_records_pagination_keyboard,
+    build_welfare_group_select_keyboard,
+    build_welfare_menu_keyboard,
 )
 from app.core.exceptions import AppError
-from app.models.enums import AdminPermissionCode, BotType, UserStatus
+from app.models.enums import (
+    AdminPermissionCode,
+    BotType,
+    GroupPermissionCode,
+    GroupRoleName,
+    PacketStatus,
+    PacketType,
+    PermissionEffect,
+    UserStatus,
+)
+from app.schemas.group import GroupConfigUpdateRequest
 from app.schemas.user import UserDetailResponse
 from app.services.bot_service import BotService
+from app.services.claim_service import ClaimService
 from app.services.group_service import GroupService
+from app.services.packet_service import PacketService
 from app.services.permission_service import PermissionService
 from app.services.point_service import PointService
 from app.services.user_service import UserService
@@ -64,6 +87,12 @@ class UserFreezeStates(StatesGroup):
 
 
 class UserUnfreezeStates(StatesGroup):
+    confirming = State()
+
+
+class WelfarePacketStates(StatesGroup):
+    waiting_amount = State()
+    waiting_count = State()
     confirming = State()
 
 
@@ -359,8 +388,9 @@ def create_management_router() -> Router:
             groups = await service.list_groups()
         if not groups:
             text = "暂无群组记录。"
+            markup = build_group_management_menu()
         else:
-            lines = ["📋 群组列表"]
+            lines = ["📋 群组列表（点击查看详情、参数开关与权限）"]
             for g in groups:
                 bot_label = (
                     f"@{g.interaction_bot_username}" if g.interaction_bot_username else "未绑定"
@@ -369,8 +399,9 @@ def create_management_router() -> Router:
                     f"#{g.id} {g.group_name} ({g.telegram_chat_id}) | Bot：{bot_label} | {g.status.value}"
                 )
             text = "\n".join(lines)
+            markup = build_group_list_keyboard(groups)
         if callback.message is not None:
-            await callback.message.answer(text, reply_markup=build_group_management_menu())
+            await callback.message.answer(text, reply_markup=markup)
         await callback.answer()
 
     @router.callback_query(F.data == "mgmt:groups:bind_help")
@@ -1193,12 +1224,575 @@ def create_management_router() -> Router:
             )
         await callback.answer()
 
+    # ------------------------------------------------------------------ #
+    # Group Detail, Config Toggles & Single-Source Permissions (Phase 4)
+    # ------------------------------------------------------------------ #
+    @router.callback_query(F.data.startswith("mgmt:group:detail:"))
+    async def cb_group_detail(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            group_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的群组 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                g = await GroupService(session).get_group(group_id)
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        bot_label = f"@{g.interaction_bot_username}" if g.interaction_bot_username else "未绑定"
+        text = (
+            "🏘 群组信息\n\n"
+            f"群组名称：{g.group_name}\n"
+            f"Chat ID：{g.telegram_chat_id}\n"
+            f"互动 Bot：{bot_label}\n"
+            f"配置版本：v{g.config_version}\n"
+            f"当前状态：{g.status.value}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(text, reply_markup=build_group_detail_keyboard(group_id))
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:group:cfg:"))
+    async def cb_group_cfg(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            group_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的群组 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            cfg = await GroupService(session).get_group_config(group_id)
+        threshold_text = (
+            "0（豁免）"
+            if cfg.participation_balance_threshold == 0
+            else f"严格大于 {format_points(cfg.participation_balance_threshold)}"
+        )
+        text = (
+            f"⚙️ 群组参数与开关（v{cfg.config_version}）\n"
+            "注：本表仅管理业务参数与开关，发包权限统一在「群组权限」中配置。\n\n"
+            f"最低/最高红包积分：{format_points(cfg.min_packet_amount)} ~ {format_points(cfg.max_packet_amount)}\n"
+            f"默认/最小/最大份数：{cfg.default_packet_count} / {cfg.min_packet_count} / {cfg.max_packet_count}\n"
+            f"默认有效期：{cfg.default_expire_minutes} 分钟（允许 {cfg.min_expire_minutes}~{cfg.max_expire_minutes} 分钟）\n"
+            f"参与门槛：{threshold_text}\n"
+            f"普通红包开关：{'开启' if cfg.enable_normal_packet else '关闭'}\n"
+            f"福利红包开关：{'开启' if cfg.enable_welfare_packet else '关闭'}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(
+                text,
+                reply_markup=build_group_config_keyboard(
+                    group_id=group_id,
+                    enable_normal=cfg.enable_normal_packet,
+                    enable_welfare=cfg.enable_welfare_packet,
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:group:toggle:"))
+    async def cb_group_cfg_toggle(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        parts = (callback.data or "").split(":")
+        try:
+            group_id = int(parts[3])
+            target = parts[4]
+        except (IndexError, ValueError):
+            await callback.answer("无效的参数。", show_alert=True)
+            return
+        async with session_factory() as session:
+            svc = GroupService(session)
+            cfg = await svc.get_group_config(group_id)
+            if target == "normal":
+                updated = await svc.update_group_config(
+                    group_id=group_id,
+                    payload=GroupConfigUpdateRequest(
+                        enable_normal_packet=not cfg.enable_normal_packet
+                    ),
+                    operator_id=admin_user_id,
+                )
+            elif target == "welfare":
+                updated = await svc.update_group_config(
+                    group_id=group_id,
+                    payload=GroupConfigUpdateRequest(
+                        enable_welfare_packet=not cfg.enable_welfare_packet
+                    ),
+                    operator_id=admin_user_id,
+                )
+            else:
+                await callback.answer("未知开关。", show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 已更新配置版本为 v{updated.config_version}\n"
+                f"普通红包：{'开启' if updated.enable_normal_packet else '关闭'} | "
+                f"福利红包：{'开启' if updated.enable_welfare_packet else '关闭'}",
+                reply_markup=build_group_config_keyboard(
+                    group_id=group_id,
+                    enable_normal=updated.enable_normal_packet,
+                    enable_welfare=updated.enable_welfare_packet,
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:group:perms:"))
+    async def cb_group_perms(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            group_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的群组 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            rows = await PermissionService(session).list_group_permissions(group_id)
+        lines = [f"🔐 群组 #{group_id} 权限配置（唯一权限源 group_permissions，默认拒绝）"]
+        if not rows:
+            lines.append("当前无显式权限规则（全部默认拒绝）。")
+        else:
+            for r in rows:
+                target = f"角色:{r.role_name}" if r.role_name else f"用户:{r.user_id}"
+                lines.append(f"• {target} | {r.permission_code} → {r.effect}")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines),
+                reply_markup=build_group_permissions_keyboard(group_id),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:group:perm:"))
+    async def cb_group_perm_set(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        parts = (callback.data or "").split(":")
+        try:
+            group_id = int(parts[3])
+            role_name = GroupRoleName(parts[4])
+            perm_code = GroupPermissionCode(parts[5])
+            effect = PermissionEffect(parts[6])
+        except (IndexError, ValueError):
+            await callback.answer("无效的权限参数。", show_alert=True)
+            return
+        async with session_factory() as session:
+            await PermissionService(session).set_group_permission(
+                group_id=group_id,
+                permission_code=perm_code,
+                effect=effect,
+                role_name=role_name,
+                operator_id=admin_user_id,
+                source_info={"channel": "management_bot", "bot_id": bot_id},
+            )
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 已更新权限：{role_name.value} | {perm_code.value} → {effect.value}",
+                reply_markup=build_group_permissions_keyboard(group_id),
+            )
+        await callback.answer()
+
+    # ------------------------------------------------------------------ #
+    # Red Packet Management (Phase 4 - BOT_FLOW.md §2.7)
+    # ------------------------------------------------------------------ #
+    @router.callback_query(F.data == "mgmt:packets")
+    async def cb_packets_menu(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        if callback.message is not None:
+            await callback.message.answer("🧧 红包管理", reply_markup=build_packet_management_menu())
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:packets:list:"))
+    async def cb_packets_list(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            page = max(int((callback.data or "").split(":")[3]), 1)
+        except (IndexError, ValueError):
+            await callback.answer("无效的页码。", show_alert=True)
+            return
+        async with session_factory() as session:
+            res = await PacketService(session).list_packets(page=page, page_size=PAGE_SIZE)
+        total_pages = max(ceil(res.total / PAGE_SIZE), 1)
+        lines = [f"📋 红包列表（第 {page}/{total_pages} 页，共 {res.total} 个）"]
+        if not res.items:
+            lines.append("暂无红包记录。")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines),
+                reply_markup=build_packet_list_keyboard(
+                    packets=res.items,
+                    callback_prefix="mgmt:packets:list",
+                    page=page,
+                    total_pages=total_pages,
+                    back_data="mgmt:packets",
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:packet:detail:"))
+    async def cb_packet_detail(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            packet_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的红包 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                p = await PacketService(session).get_packet(packet_id)
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        text = (
+            "🔍 红包详情\n\n"
+            f"红包编号：{p.packet_no}\n"
+            f"群组：{p.group_name}\n"
+            f"类型：{p.packet_type.value}\n"
+            f"创建者：{p.creator_public_display}\n"
+            f"资金来源：{p.funding_source_type.value} (#{p.funding_source_id})\n"
+            f"红包总积分：{format_points(p.total_points)}\n"
+            f"红包份数：{p.total_count}\n"
+            f"已领取份数：{p.claimed_count}\n"
+            f"剩余份数：{p.total_count - p.claimed_count}\n"
+            f"创建时间：{p.created_at.strftime('%Y-%m-%d %H:%M UTC')}\n"
+            f"到期时间：{p.expires_at.strftime('%Y-%m-%d %H:%M UTC')}\n"
+            f"状态：{p.status.value}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(
+                text,
+                reply_markup=build_packet_detail_keyboard(
+                    p.id,
+                    is_scheduled=p.status == PacketStatus.SCHEDULED,
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:packet:claims:"))
+    async def cb_packet_claims(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        parts = (callback.data or "").split(":")
+        try:
+            packet_id = int(parts[3])
+            page = max(int(parts[4]), 1)
+        except (IndexError, ValueError):
+            await callback.answer("无效的参数。", show_alert=True)
+            return
+        async with session_factory() as session:
+            claims = await ClaimService(session).list_packet_claims(
+                packet_id, page=page, page_size=PAGE_SIZE
+            )
+        total_pages = max(ceil(claims.total / PAGE_SIZE), 1)
+        lines = [f"📊 红包 #{packet_id} 领取记录（第 {page}/{total_pages} 页，共 {claims.total} 条）"]
+        if not claims.items:
+            lines.append("暂无领取记录。")
+        else:
+            for item in claims.items:
+                lines.append(f"• {item.display_text} [{item.claim_status.value}]")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines),
+                reply_markup=build_packet_claims_pagination_keyboard(
+                    packet_id=packet_id,
+                    page=page,
+                    total_pages=total_pages,
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:packet:cancel:"))
+    async def cb_packet_cancel(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            packet_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的红包 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                res = await PacketService(session).cancel_scheduled_packet(
+                    packet_id=packet_id,
+                    actor_user_id=admin_user_id,
+                    source_info={"channel": "management_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 定时红包 #{res.packet_id} 已取消，解冻退回 {format_points(res.refunded_points)} 积分。",
+                reply_markup=build_packet_management_menu(),
+            )
+        await callback.answer()
+
+    # ------------------------------------------------------------------ #
+    # Welfare Activity Management (Phase 4 - BOT_FLOW.md §2.8)
+    # ------------------------------------------------------------------ #
+    @router.callback_query(F.data == "mgmt:welfare")
+    async def cb_welfare_menu(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        await state.clear()
+        if callback.message is not None:
+            await callback.message.answer("🎁 福利活动", reply_markup=build_welfare_menu_keyboard())
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:welfare:list:"))
+    async def cb_welfare_list(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            page = max(int((callback.data or "").split(":")[3]), 1)
+        except (IndexError, ValueError):
+            await callback.answer("无效的页码。", show_alert=True)
+            return
+        async with session_factory() as session:
+            res = await PacketService(session).list_packets(
+                packet_type=PacketType.WELFARE,
+                page=page,
+                page_size=PAGE_SIZE,
+            )
+        total_pages = max(ceil(res.total / PAGE_SIZE), 1)
+        if callback.message is not None:
+            await callback.message.answer(
+                f"📋 福利红包列表（第 {page}/{total_pages} 页，共 {res.total} 个）",
+                reply_markup=build_packet_list_keyboard(
+                    packets=res.items,
+                    callback_prefix="mgmt:welfare:list",
+                    page=page,
+                    total_pages=total_pages,
+                    back_data="mgmt:welfare",
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:welfare:create")
+    async def cb_welfare_create_start(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        await state.clear()
+        async with session_factory() as session:
+            groups = await GroupService(session).list_groups()
+        if not groups:
+            await callback.answer("暂无可用群组。", show_alert=True)
+            return
+        if callback.message is not None:
+            await callback.message.answer(
+                "请选择要发送福利红包的群组：",
+                reply_markup=build_welfare_group_select_keyboard(groups),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:welfare:grp:"))
+    async def cb_welfare_select_group(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            group_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的群组 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            allowed = await PermissionService(session).check_group_permission(
+                group_id,
+                admin_user_id,
+                GroupPermissionCode.WELFARE_PACKET_CREATE,
+            )
+            if not allowed:
+                await callback.answer("无 WELFARE_PACKET_CREATE 权限。", show_alert=True)
+                return
+        await state.update_data(group_id=group_id)
+        await state.set_state(WelfarePacketStates.waiting_amount)
+        if callback.message is not None:
+            await callback.message.answer("请输入福利红包总积分（允许两位小数，最小单份 0.01）：")
+        await callback.answer()
+
+    @router.message(WelfarePacketStates.waiting_amount)
+    async def msg_welfare_amount(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        if await _require_admin_user_id(message.from_user, session_factory) is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        try:
+            parsed = parse_decimal_amount(message.text or "", field_name="福利红包积分")
+        except AppError as exc:
+            await message.answer(f"金额无效：{exc.message}，请重新输入：")
+            return
+        await state.update_data(total_points=format_points(parsed))
+        await state.set_state(WelfarePacketStates.waiting_count)
+        await message.answer("请输入福利红包份数：")
+
+    @router.message(WelfarePacketStates.waiting_count)
+    async def msg_welfare_count(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        admin_user_id = await _require_admin_user_id(message.from_user, session_factory)
+        if admin_user_id is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        raw = (message.text or "").strip()
+        if not raw.isascii() or not raw.isdigit() or int(raw) < 1:
+            await message.answer("请输入大于等于 1 的整数份数：")
+            return
+        total_count = int(raw)
+        data = await state.get_data()
+        group_id = int(data["group_id"])
+        total_points = Decimal(str(data["total_points"]))
+        token = secrets.token_hex(8)
+        await state.update_data(total_count=total_count, confirm_token=token)
+        await state.set_state(WelfarePacketStates.confirming)
+        await message.answer(
+            "🎁 福利红包创建预览（请确认）\n\n"
+            f"目标群组：#{group_id}\n"
+            f"资金来源：ADMIN_ACCOUNT（操作人 #{admin_user_id} 个人可用积分）\n"
+            f"福利红包积分：{format_points(total_points)}\n"
+            f"福利红包份数：{total_count}\n"
+            "规则提示：豁免群组参与门槛，领取后直接到账用户可用积分不冻结。",
+            reply_markup=build_confirm_welfare_keyboard(token),
+        )
+
+    @router.callback_query(F.data.startswith("mgmt:welfare:confirm:"))
+    async def cb_welfare_confirm(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+        bot_id: int | None = None,
+        bot_manager: Any = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        token = (callback.data or "").split(":")[3]
+        data = await state.get_data()
+        if data.get("confirm_token") != token:
+            await callback.answer("该操作已处理或已取消。", show_alert=True)
+            return
+        group_id = int(data["group_id"])
+        total_points = str(data["total_points"])
+        total_count = int(data["total_count"])
+        await state.clear()
+        async with session_factory() as session:
+            try:
+                pkt = await PacketService(session, publisher=bot_manager).create_packet(
+                    creator_user_id=admin_user_id,
+                    group_id=group_id,
+                    packet_type=PacketType.WELFARE,
+                    total_points=total_points,
+                    total_count=total_count,
+                    idempotency_key=f"mgmt_welfare:{token}",
+                    auto_publish=True,
+                    source_info={"channel": "management_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                if callback.message is not None:
+                    await callback.message.answer(
+                        f"❌ 创建失败：{exc.message}",
+                        reply_markup=build_welfare_menu_keyboard(),
+                    )
+                await callback.answer()
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 福利红包已提交：{pkt.packet_no}（状态：{pkt.status.value}）",
+                reply_markup=build_welfare_menu_keyboard(),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:welfare:cancel")
+    async def cb_welfare_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        if callback.message is not None:
+            await callback.message.answer(
+                "已取消创建福利红包。", reply_markup=build_welfare_menu_keyboard()
+            )
+        await callback.answer()
+
     @router.callback_query(
         F.data.in_(
             {
                 "mgmt:staff",
-                "mgmt:packets",
-                "mgmt:welfare",
                 "mgmt:stats",
                 "mgmt:settings",
                 "mgmt:audit",

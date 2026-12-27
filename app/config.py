@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     webhook_base_url: str = Field(default="")
     bot_autostart: bool = Field(default=False)
 
+    task_worker_enabled: bool = Field(default=False)
+    task_poll_interval_seconds: float = Field(default=2.0, ge=0.5, le=60.0)
+
     @field_validator("default_timezone")
     @classmethod
     def require_utc_timezone(cls, value: str) -> str:

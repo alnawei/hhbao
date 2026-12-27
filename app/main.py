@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.api import bots as bots_api
 from app.api import groups as groups_api
+from app.api import packets as packets_api
 from app.api import points as points_api
 from app.api import users as users_api
 from app.api import webhooks as webhooks_api
@@ -25,6 +26,7 @@ from app.core.logging import configure_logging, get_logger
 from app.core.redis import check_redis_health, create_redis_client
 from app.core.security import TokenCipher
 from app.models.enums import BotRuntimeStatus
+from app.tasks.packet_tasks import PacketTaskProcessor, PacketTaskRunner
 
 logger = get_logger(__name__)
 
@@ -53,6 +55,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             webhook_base_url=active_settings.webhook_base_url,
             token_verifier=token_verifier,
         )
+        task_processor = PacketTaskProcessor(
+            session_factory=session_factory,
+            publisher=bot_manager,
+        )
+        task_runner = PacketTaskRunner(
+            task_processor,
+            poll_interval_seconds=active_settings.task_poll_interval_seconds,
+        )
 
         app.state.settings = active_settings
         app.state.db_engine = engine
@@ -61,9 +71,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.token_cipher = token_cipher
         app.state.token_verifier = token_verifier
         app.state.bot_manager = bot_manager
+        app.state.packet_task_processor = task_processor
+        app.state.packet_task_runner = task_runner
 
         if active_settings.bot_autostart:
             await bot_manager.startup_from_database()
+        if active_settings.task_worker_enabled:
+            task_runner.start()
 
         logger.info(
             "app_startup",
@@ -72,10 +86,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             timezone=active_settings.default_timezone,
             bot_run_mode=active_settings.bot_run_mode,
             bot_autostart=active_settings.bot_autostart,
+            task_worker_enabled=active_settings.task_worker_enabled,
         )
         try:
             yield
         finally:
+            await task_runner.stop()
             await bot_manager.shutdown_all()
             await redis_client.aclose()
             await engine.dispose()
@@ -83,7 +99,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=active_settings.app_name,
-        version="0.3.0",
+        version="0.4.0",
         lifespan=lifespan,
     )
     register_exception_handlers(app)
@@ -91,6 +107,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(groups_api.router)
     app.include_router(users_api.router)
     app.include_router(points_api.router)
+    app.include_router(packets_api.router)
     app.include_router(webhooks_api.router)
 
     @app.get("/health", tags=["system"])

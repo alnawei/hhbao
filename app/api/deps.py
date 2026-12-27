@@ -9,9 +9,12 @@ from app.bots.manager import BotManager
 from app.core.database import get_db_session
 from app.core.exceptions import AuthenticationError, PermissionDeniedError, ValidationError
 from app.services.bot_service import BotService
+from app.services.claim_service import ClaimService
 from app.services.group_service import GroupService
+from app.services.packet_service import PacketService
 from app.services.permission_service import PermissionService
 from app.services.point_service import PointService
+from app.services.staff_fund_service import StaffFundService
 from app.services.user_service import UserService
 
 
@@ -75,6 +78,35 @@ def get_point_service(
     )
 
 
+def get_staff_fund_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> StaffFundService:
+    """Construct a StaffFundService bound to the request session."""
+    return StaffFundService(session)
+
+
+def get_packet_service(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> PacketService:
+    """Construct a PacketService wired with BotManager as Telegram packet publisher."""
+    return PacketService(
+        session,
+        publisher=getattr(request.app.state, "bot_manager", None),
+    )
+
+
+def get_claim_service(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> ClaimService:
+    """Construct a ClaimService wired with BotManager as Telegram message editor."""
+    return ClaimService(
+        session,
+        publisher=getattr(request.app.state, "bot_manager", None),
+    )
+
+
 async def get_optional_operator_id(
     x_operator_user_id: int | None = Header(default=None, alias="X-Operator-User-Id"),
     bot_service: BotService = Depends(get_bot_service),
@@ -106,6 +138,23 @@ async def require_telegram_user_id(
     if x_telegram_user_id is None or x_telegram_user_id <= 0:
         raise AuthenticationError("Missing or invalid X-Telegram-User-Id header")
     return x_telegram_user_id
+
+
+async def resolve_actor_user_id(
+    x_operator_user_id: int | None = Header(default=None, alias="X-Operator-User-Id"),
+    x_telegram_user_id: int | None = Header(default=None, alias="X-Telegram-User-Id"),
+    bot_service: BotService = Depends(get_bot_service),
+    user_service: UserService = Depends(get_user_service),
+) -> int:
+    """Resolve internal actor user_id from active admin header or Telegram user ID header."""
+    if x_operator_user_id is not None:
+        if not await bot_service.is_active_admin_user_id(x_operator_user_id):
+            raise PermissionDeniedError("Operator user is not an active platform administrator")
+        return x_operator_user_id
+    if x_telegram_user_id is not None and x_telegram_user_id > 0:
+        detail = await user_service.get_user_detail_by_telegram_id(x_telegram_user_id)
+        return detail.id
+    raise AuthenticationError("Provide X-Operator-User-Id or X-Telegram-User-Id header")
 
 
 async def require_idempotency_key(

@@ -2,6 +2,8 @@
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from app.schemas.group import GroupResponse
+from app.schemas.packet import PacketDetailResponse
 from app.schemas.user import UserDetailResponse
 
 
@@ -181,3 +183,232 @@ def build_user_records_pagination_keyboard(
         [InlineKeyboardButton(text="⬅️ 返回用户详情", callback_data=f"mgmt:user:detail:{user_id}")]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_group_list_keyboard(groups: list[GroupResponse]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for g in groups:
+        bot_label = f"@{g.interaction_bot_username}" if g.interaction_bot_username else "未绑定"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"#{g.id} {g.group_name} ({bot_label})",
+                    callback_data=f"mgmt:group:detail:{g.id}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="⬅️ 返回群组管理", callback_data="mgmt:groups")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_group_detail_keyboard(group_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="群组参数与开关", callback_data=f"mgmt:group:cfg:{group_id}"
+                ),
+                InlineKeyboardButton(
+                    text="群组权限", callback_data=f"mgmt:group:perms:{group_id}"
+                ),
+            ],
+            [InlineKeyboardButton(text="⬅️ 返回群组列表", callback_data="mgmt:groups:list")],
+        ]
+    )
+
+
+def build_group_config_keyboard(
+    *,
+    group_id: int,
+    enable_normal: bool,
+    enable_welfare: bool,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"普通红包开关：{'开启' if enable_normal else '关闭'}（点击切换）",
+                    callback_data=f"mgmt:group:toggle:{group_id}:normal",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"福利红包开关：{'开启' if enable_welfare else '关闭'}（点击切换）",
+                    callback_data=f"mgmt:group:toggle:{group_id}:welfare",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ 返回群组详情", callback_data=f"mgmt:group:detail:{group_id}"
+                )
+            ],
+        ]
+    )
+
+
+def build_group_permissions_keyboard(group_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="允许 USER 发普通红包",
+                    callback_data=f"mgmt:group:perm:{group_id}:USER:PACKET_CREATE:ALLOW",
+                ),
+                InlineKeyboardButton(
+                    text="拒绝 USER 发普通红包",
+                    callback_data=f"mgmt:group:perm:{group_id}:USER:PACKET_CREATE:DENY",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="允许 ADMIN 发福利红包",
+                    callback_data=f"mgmt:group:perm:{group_id}:ADMIN:WELFARE_PACKET_CREATE:ALLOW",
+                ),
+                InlineKeyboardButton(
+                    text="拒绝 ADMIN 发福利红包",
+                    callback_data=f"mgmt:group:perm:{group_id}:ADMIN:WELFARE_PACKET_CREATE:DENY",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ 返回群组详情", callback_data=f"mgmt:group:detail:{group_id}"
+                )
+            ],
+        ]
+    )
+
+
+def build_packet_management_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📋 红包列表", callback_data="mgmt:packets:list:1")],
+            [InlineKeyboardButton(text="⬅️ 返回主菜单", callback_data="mgmt:home")],
+        ]
+    )
+
+
+def build_packet_list_keyboard(
+    *,
+    packets: list[PacketDetailResponse],
+    callback_prefix: str,
+    page: int,
+    total_pages: int,
+    back_data: str = "mgmt:packets",
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for p in packets:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"#{p.id} {p.packet_no[-6:]} {p.status.value}",
+                    callback_data=f"mgmt:packet:detail:{p.id}",
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav.append(
+            InlineKeyboardButton(text="⬅️ 上一页", callback_data=f"{callback_prefix}:{page - 1}")
+        )
+    if page < total_pages:
+        nav.append(
+            InlineKeyboardButton(text="下一页 ➡️", callback_data=f"{callback_prefix}:{page + 1}")
+        )
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="⬅️ 返回", callback_data=back_data)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_packet_detail_keyboard(
+    packet_id: int,
+    *,
+    is_scheduled: bool,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="📊 领取记录", callback_data=f"mgmt:packet:claims:{packet_id}:1"
+            )
+        ]
+    ]
+    if is_scheduled:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="❌ 取消定时发布", callback_data=f"mgmt:packet:cancel:{packet_id}"
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="⬅️ 返回红包列表", callback_data="mgmt:packets:list:1")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_packet_claims_pagination_keyboard(
+    *,
+    packet_id: int,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    nav: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav.append(
+            InlineKeyboardButton(
+                text="⬅️ 上一页", callback_data=f"mgmt:packet:claims:{packet_id}:{page - 1}"
+            )
+        )
+    if page < total_pages:
+        nav.append(
+            InlineKeyboardButton(
+                text="下一页 ➡️", callback_data=f"mgmt:packet:claims:{packet_id}:{page + 1}"
+            )
+        )
+    if nav:
+        rows.append(nav)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ 返回红包详情", callback_data=f"mgmt:packet:detail:{packet_id}"
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_welfare_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🎁 创建福利红包", callback_data="mgmt:welfare:create")],
+            [InlineKeyboardButton(text="📋 活动列表", callback_data="mgmt:welfare:list:1")],
+            [InlineKeyboardButton(text="⬅️ 返回主菜单", callback_data="mgmt:home")],
+        ]
+    )
+
+
+def build_welfare_group_select_keyboard(groups: list[GroupResponse]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"#{g.id} {g.group_name}",
+                callback_data=f"mgmt:welfare:grp:{g.id}",
+            )
+        ]
+        for g in groups
+    ]
+    rows.append([InlineKeyboardButton(text="⬅️ 返回福利活动", callback_data="mgmt:welfare")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_confirm_welfare_keyboard(confirm_token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ 确认创建", callback_data=f"mgmt:welfare:confirm:{confirm_token}"
+                ),
+                InlineKeyboardButton(text="❌ 取消", callback_data="mgmt:welfare:cancel"),
+            ]
+        ]
+    )
+

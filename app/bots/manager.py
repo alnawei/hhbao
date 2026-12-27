@@ -397,3 +397,54 @@ class BotManager:
             )
             return False
 
+    async def send_group_packet_message(
+        self,
+        *,
+        bot_id: int,
+        chat_id: int,
+        text: str,
+        reply_markup: Any = None,
+    ) -> int:
+        """Send a red packet message through the specified running group interaction Bot."""
+        instance = self._instances.get(bot_id)
+        if instance is None or instance.runtime_status != BotRuntimeStatus.RUNNING:
+            raise RuntimeError(f"Bot {bot_id} is not running")
+        msg = await instance.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=reply_markup,
+        )
+        return int(msg.message_id)
+
+    async def edit_group_packet_message(
+        self,
+        *,
+        bot_id: int,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: Any = None,
+    ) -> bool:
+        """Best-effort edit of an existing group red packet card; never throws."""
+        instance = self._instances.get(bot_id)
+        if instance is None or instance.runtime_status != BotRuntimeStatus.RUNNING:
+            return False
+        try:
+            await instance.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                reply_markup=reply_markup,
+            )
+            return True
+        except Exception as exc:
+            logger.warning(
+                "bot_edit_packet_message_failed",
+                bot_id=bot_id,
+                chat_id=chat_id,
+                message_id=message_id,
+                error_type=type(exc).__name__,
+            )
+            return False
+
+
