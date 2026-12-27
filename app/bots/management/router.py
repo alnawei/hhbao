@@ -1,6 +1,8 @@
 """Management Bot router handling admin-only platform management flows (BOT_FLOW.md §2)."""
 
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+import json
 from math import ceil
 import secrets
 from typing import Any
@@ -14,9 +16,14 @@ from aiogram.types import User as TgUser
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.bots.management.keyboards import (
+    build_audit_back_keyboard,
+    build_audit_list_keyboard,
     build_bot_management_menu,
     build_confirm_add_bot_keyboard,
+    build_confirm_group_param_keyboard,
     build_confirm_operation_keyboard,
+    build_confirm_scheduled_welfare_keyboard,
+    build_confirm_staff_op_keyboard,
     build_confirm_welfare_keyboard,
     build_group_config_keyboard,
     build_group_detail_keyboard,
@@ -30,6 +37,8 @@ from app.bots.management.keyboards import (
     build_packet_management_menu,
     build_round_detail_keyboard,
     build_round_list_keyboard,
+    build_scheduled_welfare_group_select_keyboard,
+    build_settings_menu_keyboard,
     build_staff_back_home_keyboard,
     build_staff_bot_select_keyboard,
     build_staff_detail_keyboard,
@@ -37,7 +46,9 @@ from app.bots.management.keyboards import (
     build_staff_management_menu,
     build_staff_pick_for_bot_keyboard,
     build_staff_restricted_menu,
-    build_confirm_staff_op_keyboard,
+    build_stats_back_keyboard,
+    build_stats_menu_keyboard,
+    build_tasks_list_keyboard,
     build_user_detail_keyboard,
     build_user_list_keyboard,
     build_user_management_menu,
@@ -60,8 +71,11 @@ from app.models.enums import (
     UserStatus,
 )
 from app.models.staff import StaffMember
+from app.repositories.staff_repository import MAX_ASSISTANTS_SETTING_KEY
 from app.schemas.group import GroupConfigUpdateRequest
 from app.schemas.user import UserDetailResponse
+from app.services.alert_service import AlertService
+from app.services.audit_service import AuditService
 from app.services.bot_service import BotService
 from app.services.claim_service import ClaimService
 from app.services.group_service import GroupService
@@ -72,6 +86,8 @@ from app.services.point_service import PointService
 from app.services.round_service import RoundService
 from app.services.staff_fund_service import StaffFundService
 from app.services.staff_service import StaffService
+from app.services.statistics_service import StatisticsService
+from app.services.task_recovery_service import TaskRecoveryService
 from app.services.user_service import UserService
 from app.utils.decimal_utils import TWO_PLACES, format_points, parse_decimal_amount
 
@@ -121,6 +137,22 @@ class AddStaffStates(StatesGroup):
 class StaffFundOpStates(StatesGroup):
     waiting_amount = State()
     waiting_reason = State()
+    confirming = State()
+
+
+class SystemSettingStates(StatesGroup):
+    waiting_max_assistants = State()
+
+
+class GroupParamEditStates(StatesGroup):
+    waiting_value = State()
+    confirming = State()
+
+
+class ScheduledWelfareStates(StatesGroup):
+    waiting_amount = State()
+    waiting_count = State()
+    waiting_delay_minutes = State()
     confirming = State()
 
 
@@ -1360,7 +1392,8 @@ def create_management_router() -> Router:
             f"默认有效期：{cfg.default_expire_minutes} 分钟（允许 {cfg.min_expire_minutes}~{cfg.max_expire_minutes} 分钟）\n"
             f"参与门槛：{threshold_text}\n"
             f"普通红包开关：{'开启' if cfg.enable_normal_packet else '关闭'}\n"
-            f"福利红包开关：{'开启' if cfg.enable_welfare_packet else '关闭'}"
+            f"福利红包开关：{'开启' if cfg.enable_welfare_packet else '关闭'}\n"
+            f"礼包接龙开关：{'开启' if cfg.enable_gift_round else '关闭'}"
         )
         if callback.message is not None:
             await callback.message.answer(
@@ -1369,7 +1402,47 @@ def create_management_router() -> Router:
                     group_id=group_id,
                     enable_normal=cfg.enable_normal_packet,
                     enable_welfare=cfg.enable_welfare_packet,
+                    enable_gift_round=cfg.enable_gift_round,
                 ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:group:stats:"))
+    async def cb_group_stats(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            group_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的群组 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            st = await StatisticsService(session).get_platform_statistics(
+                operator_id=admin_user_id, group_id=group_id
+            )
+        lines = [f"📊 群组 #{group_id} 运营统计"]
+        if st.group_breakdown:
+            g = st.group_breakdown[0]
+            lines.extend(
+                [
+                    f"群组名称：{g.group_name}",
+                    f"红包总数：{g.packets_count}（福利 {g.welfare_packets_count}）",
+                    f"总积分：{format_points(g.total_packet_points)} | 已领取：{format_points(g.total_claimed_points)}",
+                    f"领取人次：{g.claims_count} | 参与人数：{g.packet_participants_count}",
+                    f"互动活跃用户：{g.interaction_active_users}",
+                    f"邀请访问：{st.staff.total_invite_visits} | 归属新用户：{st.staff.total_attributed_users}",
+                ]
+            )
+        else:
+            lines.append("暂无统计数据。")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_group_detail_keyboard(group_id)
             )
         await callback.answer()
 
@@ -1408,6 +1481,14 @@ def create_management_router() -> Router:
                     ),
                     operator_id=admin_user_id,
                 )
+            elif target == "gift_round":
+                updated = await svc.update_group_config(
+                    group_id=group_id,
+                    payload=GroupConfigUpdateRequest(
+                        enable_gift_round=not cfg.enable_gift_round
+                    ),
+                    operator_id=admin_user_id,
+                )
             else:
                 await callback.answer("未知开关。", show_alert=True)
                 return
@@ -1415,11 +1496,153 @@ def create_management_router() -> Router:
             await callback.message.answer(
                 f"✅ 已更新配置版本为 v{updated.config_version}\n"
                 f"普通红包：{'开启' if updated.enable_normal_packet else '关闭'} | "
-                f"福利红包：{'开启' if updated.enable_welfare_packet else '关闭'}",
+                f"福利红包：{'开启' if updated.enable_welfare_packet else '关闭'} | "
+                f"礼包接龙：{'开启' if updated.enable_gift_round else '关闭'}",
                 reply_markup=build_group_config_keyboard(
                     group_id=group_id,
                     enable_normal=updated.enable_normal_packet,
                     enable_welfare=updated.enable_welfare_packet,
+                    enable_gift_round=updated.enable_gift_round,
+                ),
+            )
+        await callback.answer()
+
+    _GROUP_EDIT_LABELS = {
+        "min_amount": "最低红包积分（> 0，最多两位小数）",
+        "max_amount": "最高红包积分（> 0，最多两位小数）",
+        "default_count": "默认红包份数（正整数）",
+        "default_expire": "默认有效期（1~1440 分钟）",
+        "threshold": "参与门槛（0 为豁免，> 0 严格大于）",
+    }
+
+    @router.callback_query(F.data.startswith("mgmt:group:edit:"))
+    async def cb_group_edit_start(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        parts = (callback.data or "").split(":")
+        try:
+            group_id = int(parts[3])
+            field_key = parts[4]
+        except (IndexError, ValueError):
+            await callback.answer("无效的参数。", show_alert=True)
+            return
+        if field_key not in _GROUP_EDIT_LABELS:
+            await callback.answer("不支持修改该参数。", show_alert=True)
+            return
+        await state.clear()
+        await state.update_data(group_id=group_id, field_key=field_key)
+        await state.set_state(GroupParamEditStates.waiting_value)
+        if callback.message is not None:
+            await callback.message.answer(
+                f"请输入群组 #{group_id} 新的{_GROUP_EDIT_LABELS[field_key]}："
+            )
+        await callback.answer()
+
+    @router.message(GroupParamEditStates.waiting_value)
+    async def msg_group_edit_value(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        if await _require_admin_user_id(message.from_user, session_factory) is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        data = await state.get_data()
+        group_id = int(data["group_id"])
+        field_key = str(data["field_key"])
+        raw = (message.text or "").strip()
+        try:
+            if field_key in {"min_amount", "max_amount"}:
+                val_str = format_points(parse_decimal_amount(raw, field_name=field_key))
+            elif field_key == "threshold":
+                val_str = format_points(
+                    parse_decimal_amount(raw, field_name="threshold", allow_zero=True)
+                )
+            elif field_key == "default_count":
+                if not raw.isascii() or not raw.isdigit() or int(raw) < 1:
+                    raise ValueError("份数必须为正整数")
+                val_str = str(int(raw))
+            elif field_key == "default_expire":
+                if not raw.isascii() or not raw.isdigit() or not (1 <= int(raw) <= 1440):
+                    raise ValueError("有效期必须在 1 到 1440 分钟之间")
+                val_str = str(int(raw))
+            else:
+                raise ValueError("不支持的字段")
+        except (AppError, ValueError) as exc:
+            msg = exc.message if isinstance(exc, AppError) else str(exc)
+            await message.answer(f"输入无效：{msg}，请重新输入：")
+            return
+        token = secrets.token_hex(8)
+        await state.update_data(new_value=val_str, confirm_token=token)
+        await state.set_state(GroupParamEditStates.confirming)
+        await message.answer(
+            f"⚙️ 群组 #{group_id} 参数修改预览（请确认）\n"
+            f"参数：{_GROUP_EDIT_LABELS[field_key]}\n"
+            f"新值：{val_str}",
+            reply_markup=build_confirm_group_param_keyboard(token, group_id=group_id),
+        )
+
+    @router.callback_query(F.data.startswith("mgmt:group:edit_confirm:"))
+    async def cb_group_edit_confirm(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        token = (callback.data or "").split(":")[3]
+        data = await state.get_data()
+        if data.get("confirm_token") != token:
+            await callback.answer("该操作已处理或已取消。", show_alert=True)
+            return
+        group_id = int(data["group_id"])
+        field_key = str(data["field_key"])
+        new_value = str(data["new_value"])
+        await state.clear()
+        payload_kwargs: dict[str, Any] = {}
+        if field_key == "min_amount":
+            payload_kwargs["min_packet_amount"] = Decimal(new_value)
+        elif field_key == "max_amount":
+            payload_kwargs["max_packet_amount"] = Decimal(new_value)
+        elif field_key == "threshold":
+            payload_kwargs["participation_balance_threshold"] = Decimal(new_value)
+        elif field_key == "default_count":
+            payload_kwargs["default_packet_count"] = int(new_value)
+        elif field_key == "default_expire":
+            payload_kwargs["default_expire_minutes"] = int(new_value)
+        async with session_factory() as session:
+            try:
+                updated = await GroupService(session).update_group_config(
+                    group_id=group_id,
+                    payload=GroupConfigUpdateRequest(**payload_kwargs),
+                    operator_id=admin_user_id,
+                )
+            except AppError as exc:
+                if callback.message is not None:
+                    await callback.message.answer(
+                        f"❌ 修改失败：{exc.message}",
+                        reply_markup=build_group_detail_keyboard(group_id),
+                    )
+                await callback.answer()
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 已更新群组 #{group_id} 参数（配置版本 v{updated.config_version}）",
+                reply_markup=build_group_config_keyboard(
+                    group_id=group_id,
+                    enable_normal=updated.enable_normal_packet,
+                    enable_welfare=updated.enable_welfare_packet,
+                    enable_gift_round=updated.enable_gift_round,
                 ),
             )
         await callback.answer()
@@ -1648,6 +1871,41 @@ def create_management_router() -> Router:
             )
         await callback.answer()
 
+    @router.callback_query(F.data == "mgmt:packets:anomalies")
+    async def cb_packets_anomalies(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        async with session_factory() as session:
+            summary = await AlertService().list_alerts(session, operator_id=admin_user_id)
+        relevant = [
+            a
+            for a in summary.items
+            if a.alert_code
+            in {
+                "PACKET_PUBLISH_FAILED",
+                "TASK_FAILED",
+                "TASK_STALE_LEASE",
+                "ROUND_STRANDED",
+                "NEXT_ROUND_FAILED",
+            }
+        ]
+        lines = [f"⚠️ 红包与任务异常记录（共 {len(relevant)} 条）"]
+        if not relevant:
+            lines.append("当前无异常记录。")
+        else:
+            for item in relevant[:15]:
+                lines.append(f"• [{item.severity}] {item.alert_code}: {item.message}")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_packet_management_menu()
+            )
+        await callback.answer()
+
     # ------------------------------------------------------------------ #
     # Welfare Activity Management (Phase 4 - BOT_FLOW.md §2.8)
     # ------------------------------------------------------------------ #
@@ -1859,6 +2117,213 @@ def create_management_router() -> Router:
         if callback.message is not None:
             await callback.message.answer(
                 "已取消创建福利红包。", reply_markup=build_welfare_menu_keyboard()
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:welfare:stats")
+    async def cb_welfare_stats(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        async with session_factory() as session:
+            ws = await StatisticsService(session).get_welfare_statistics(
+                operator_id=admin_user_id
+            )
+        text = (
+            "📊 福利活动统计\n\n"
+            f"福利红包总数：{ws.total_welfare_packets}\n"
+            f"定时中：{ws.scheduled_count} | 进行中：{ws.active_count} | 已领完：{ws.completed_count}\n"
+            f"已退款：{ws.refunded_count} | 已取消：{ws.cancelled_count} | 发布失败：{ws.publish_failed_count}\n"
+            f"发放总额：{format_points(ws.total_points)} | 已领取：{format_points(ws.claimed_points)}\n"
+            f"已退回：{format_points(ws.refunded_points)} | 领取人次：{ws.claims_count} / 人数：{ws.participants_count}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(text, reply_markup=build_welfare_menu_keyboard())
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:welfare:schedule")
+    async def cb_welfare_schedule_start(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        await state.clear()
+        async with session_factory() as session:
+            groups = await GroupService(session).list_groups()
+        if not groups:
+            await callback.answer("暂无可用群组。", show_alert=True)
+            return
+        if callback.message is not None:
+            await callback.message.answer(
+                "⏰ 请选择要定时发布福利红包的群组：",
+                reply_markup=build_scheduled_welfare_group_select_keyboard(groups),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:welfare:sch_grp:"))
+    async def cb_welfare_sch_select_group(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            group_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的群组 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            allowed = await PermissionService(session).check_group_permission(
+                group_id, admin_user_id, GroupPermissionCode.WELFARE_PACKET_CREATE
+            )
+            if not allowed:
+                await callback.answer("无 WELFARE_PACKET_CREATE 权限。", show_alert=True)
+                return
+        await state.update_data(group_id=group_id)
+        await state.set_state(ScheduledWelfareStates.waiting_amount)
+        if callback.message is not None:
+            await callback.message.answer("请输入定时福利红包总积分（允许两位小数，最小单份 0.01）：")
+        await callback.answer()
+
+    @router.message(ScheduledWelfareStates.waiting_amount)
+    async def msg_sch_welfare_amount(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        if await _require_admin_user_id(message.from_user, session_factory) is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        try:
+            parsed = parse_decimal_amount(message.text or "", field_name="福利红包积分")
+        except AppError as exc:
+            await message.answer(f"金额无效：{exc.message}，请重新输入：")
+            return
+        await state.update_data(total_points=format_points(parsed))
+        await state.set_state(ScheduledWelfareStates.waiting_count)
+        await message.answer("请输入定时福利红包份数：")
+
+    @router.message(ScheduledWelfareStates.waiting_count)
+    async def msg_sch_welfare_count(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        if await _require_admin_user_id(message.from_user, session_factory) is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        raw = (message.text or "").strip()
+        if not raw.isascii() or not raw.isdigit() or int(raw) < 1:
+            await message.answer("请输入大于等于 1 的整数份数：")
+            return
+        await state.update_data(total_count=int(raw))
+        await state.set_state(ScheduledWelfareStates.waiting_delay_minutes)
+        await message.answer("请输入延迟发布分钟数（1~10080 分钟）：")
+
+    @router.message(ScheduledWelfareStates.waiting_delay_minutes)
+    async def msg_sch_welfare_delay(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        admin_user_id = await _require_admin_user_id(message.from_user, session_factory)
+        if admin_user_id is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        raw = (message.text or "").strip()
+        if not raw.isascii() or not raw.isdigit() or not (1 <= int(raw) <= 10080):
+            await message.answer("请输入 1~10080 之间的整数分钟数：")
+            return
+        delay_minutes = int(raw)
+        data = await state.get_data()
+        group_id = int(data["group_id"])
+        total_points = Decimal(str(data["total_points"]))
+        total_count = int(data["total_count"])
+        scheduled_at = datetime.now(UTC) + timedelta(minutes=delay_minutes)
+        token = secrets.token_hex(8)
+        await state.update_data(
+            delay_minutes=delay_minutes,
+            scheduled_at_iso=scheduled_at.isoformat(),
+            confirm_token=token,
+        )
+        await state.set_state(ScheduledWelfareStates.confirming)
+        await message.answer(
+            "⏰ 定时福利红包预览（请确认）\n\n"
+            f"目标群组：#{group_id}\n"
+            f"资金来源：ADMIN_ACCOUNT（操作人 #{admin_user_id} 个人可用积分，创建时预冻结 SCHEDULED_PACKET_FREEZE）\n"
+            f"福利红包积分：{format_points(total_points)}\n"
+            f"福利红包份数：{total_count}\n"
+            f"计划发布时间：{scheduled_at.strftime('%Y-%m-%d %H:%M UTC')}（{delay_minutes} 分钟后）\n"
+            "规则提示：取消或发布失败将全额解冻退回原出资账户。",
+            reply_markup=build_confirm_scheduled_welfare_keyboard(token),
+        )
+
+    @router.callback_query(F.data.startswith("mgmt:welfare:sch_confirm:"))
+    async def cb_welfare_sch_confirm(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+        bot_id: int | None = None,
+        bot_manager: Any = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        token = (callback.data or "").split(":")[3]
+        data = await state.get_data()
+        if data.get("confirm_token") != token:
+            await callback.answer("该操作已处理或已取消。", show_alert=True)
+            return
+        group_id = int(data["group_id"])
+        total_points = str(data["total_points"])
+        total_count = int(data["total_count"])
+        scheduled_at = datetime.fromisoformat(str(data["scheduled_at_iso"]))
+        await state.clear()
+        async with session_factory() as session:
+            try:
+                pkt = await PacketService(session, publisher=bot_manager).create_packet(
+                    creator_user_id=admin_user_id,
+                    group_id=group_id,
+                    packet_type=PacketType.WELFARE,
+                    total_points=total_points,
+                    total_count=total_count,
+                    scheduled_at=scheduled_at,
+                    idempotency_key=f"mgmt_sch_welfare:{token}",
+                    auto_publish=False,
+                    source_info={"channel": "management_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                if callback.message is not None:
+                    await callback.message.answer(
+                        f"❌ 创建失败：{exc.message}",
+                        reply_markup=build_welfare_menu_keyboard(),
+                    )
+                await callback.answer()
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 定时福利红包已创建并预冻结资金：{pkt.packet_no}（状态：{pkt.status.value}）",
+                reply_markup=build_welfare_menu_keyboard(),
             )
         await callback.answer()
 
@@ -2635,22 +3100,430 @@ def create_management_router() -> Router:
             await callback.message.answer(text, reply_markup=build_staff_management_menu())
         await callback.answer()
 
-    @router.callback_query(
-        F.data.in_(
-            {
-                "mgmt:stats",
-                "mgmt:settings",
-                "mgmt:audit",
-            }
-        )
-    )
-    async def cb_pending_phase_module(
+    # ------------------------------------------------------------------ #
+    # Phase 7: Operational Statistics, Reconciliation & Alerts
+    # ------------------------------------------------------------------ #
+    @router.callback_query(F.data == "mgmt:stats")
+    async def cb_mgmt_stats_menu(
         callback: CallbackQuery,
         session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
     ) -> None:
         if await _require_admin_user_id(callback.from_user, session_factory) is None:
             await callback.answer("无权限访问管理后台。", show_alert=True)
             return
-        await callback.answer("该模块将在后续阶段接入。", show_alert=False)
+        await state.clear()
+        if callback.message is not None:
+            await callback.message.answer(
+                "📊 数据统计与监控中心", reply_markup=build_stats_menu_keyboard()
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:stats:overview")
+    async def cb_mgmt_stats_overview(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        async with session_factory() as session:
+            st = await StatisticsService(session).get_platform_statistics(
+                operator_id=admin_user_id
+            )
+        text = (
+            "📈 全平台运营统计总览\n\n"
+            f"用户：总数 {st.users.total_users}（新增 {st.users.new_users} | 冻结 {st.users.frozen_users}）\n"
+            f"双活跃：互动活跃 {st.users.interaction_active_users} | 服务活跃 {st.users.service_active_users}\n"
+            f"用户积分：可用 {format_points(st.users.total_available_points)} | "
+            f"冻结 {format_points(st.users.total_frozen_points)} | 合计 {format_points(st.users.total_user_points)}\n\n"
+            f"红包：总数 {st.packets.total_packets}（普通 {st.packets.normal_packets} / 福利 {st.packets.welfare_packets} / 定时 {st.packets.scheduled_packets}）\n"
+            f"发布：成功 {st.packets.published_success_packets} / 失败 {st.packets.publish_failed_packets} / 取消 {st.packets.cancelled_packets}\n"
+            f"账本核对：发放 {format_points(st.packets.ledger_distributed_points)} | 退款 {format_points(st.packets.ledger_refunded_points)}\n\n"
+            f"轮次：总 {st.rounds.total_rounds}（进行中 {st.rounds.active_rounds} / 已完成 {st.rounds.completed_rounds} / 滞留 {st.rounds.stranded_rounds}）\n"
+            f"群组/Bot：群组 {st.groups.active_groups}/{st.groups.total_groups} | Bot {st.groups.active_bots}/{st.groups.total_bots}（异常 {st.groups.error_bots}）\n"
+            f"工作人员：{st.staff.active_staff}/{st.staff.total_staff} | 邀请访问 {st.staff.total_invite_visits} / 归属新用户 {st.staff.total_attributed_users}\n"
+            f"礼包资金：可用 {format_points(st.staff.total_staff_fund_available)} | 冻结 {format_points(st.staff.total_staff_fund_frozen)}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(text, reply_markup=build_stats_back_keyboard())
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:stats:groups")
+    async def cb_mgmt_stats_groups(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        async with session_factory() as session:
+            st = await StatisticsService(session).get_platform_statistics(
+                operator_id=admin_user_id
+            )
+        lines = [f"🏘 群组运营统计（共 {len(st.group_breakdown)} 个）"]
+        if not st.group_breakdown:
+            lines.append("暂无群组数据。")
+        for g in st.group_breakdown[:15]:
+            lines.append(
+                f"• #{g.group_id} {g.group_name} | 红包 {g.packets_count} | "
+                f"参与 {g.packet_participants_count} | 互动活跃 {g.interaction_active_users} | "
+                f"总积分 {format_points(g.total_packet_points)}"
+            )
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_stats_back_keyboard()
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:stats:welfare")
+    async def cb_mgmt_stats_welfare(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        async with session_factory() as session:
+            ws = await StatisticsService(session).get_welfare_statistics(
+                operator_id=admin_user_id
+            )
+        text = (
+            "🎁 福利活动统计\n\n"
+            f"总数：{ws.total_welfare_packets} | 定时中：{ws.scheduled_count} | 进行中：{ws.active_count}\n"
+            f"已完成：{ws.completed_count} | 已退款：{ws.refunded_count} | 已取消：{ws.cancelled_count} | 失败：{ws.publish_failed_count}\n"
+            f"总积分：{format_points(ws.total_points)} | 已领：{format_points(ws.claimed_points)} | 已退：{format_points(ws.refunded_points)}\n"
+            f"领取人次：{ws.claims_count} | 参与人数：{ws.participants_count}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(text, reply_markup=build_stats_back_keyboard())
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:stats:reconcile")
+    async def cb_mgmt_stats_reconcile(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        async with session_factory() as session:
+            rec = await StatisticsService(session).check_ledger_reconciliation(
+                operator_id=admin_user_id
+            )
+        status_label = "✅ 一致（无差异）" if rec.is_consistent else f"❌ 发现 {len(rec.issues)} 项差异"
+        lines = [
+            f"账本一致性对账：{status_label}",
+            f"用户账户：{rec.checked_user_accounts}（异常 {rec.mismatched_user_accounts}）",
+            f"工作人员资金账户：{rec.checked_staff_accounts}（异常 {rec.mismatched_staff_accounts}）",
+            f"红包：{rec.checked_packets}（异常 {rec.mismatched_packets}）",
+            f"轮次：{rec.checked_rounds}（异常 {rec.mismatched_rounds}）",
+        ]
+        for issue in rec.issues[:10]:
+            lines.append(f"• [{issue.category}] {issue.message}")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_stats_back_keyboard()
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:stats:alerts")
+    async def cb_mgmt_stats_alerts(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        async with session_factory() as session:
+            summary = await AlertService().list_alerts(session, operator_id=admin_user_id)
+        lines = [
+            f"⚠️ 平台异常告警（共 {summary.total_alerts} 条 | CRITICAL {summary.critical_count} / WARNING {summary.warning_count}）"
+        ]
+        if not summary.items:
+            lines.append("当前系统运行正常，无异常告警。")
+        for item in summary.items[:15]:
+            lines.append(f"• [{item.severity}] {item.alert_code}: {item.message}")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines), reply_markup=build_stats_back_keyboard()
+            )
+        await callback.answer()
+
+    # ------------------------------------------------------------------ #
+    # Phase 7: System Settings & Persistent Task Recovery
+    # ------------------------------------------------------------------ #
+    @router.callback_query(F.data == "mgmt:settings")
+    async def cb_mgmt_settings_menu(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        await state.clear()
+        async with session_factory() as session:
+            settings_list = await AuditService(session).list_system_settings(
+                operator_id=admin_user_id
+            )
+            max_asst = 5
+            for item in settings_list.items:
+                if item.setting_key == MAX_ASSISTANTS_SETTING_KEY:
+                    max_asst = int(item.setting_value.get("value", 5))
+            tasks_res = await TaskRecoveryService(
+                session_factory=session_factory
+            ).list_tasks(session, operator_id=admin_user_id, page=1, page_size=1)
+        text = (
+            "⚙️ 系统设置与任务调度\n\n"
+            f"每群互动 Bot 协助人员上限：{max_asst} 名\n"
+            f"持久化定时任务总数：{tasks_res.total}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(text, reply_markup=build_settings_menu_keyboard())
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:settings:edit_max_assistants")
+    async def cb_mgmt_settings_edit_max_asst(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        await state.clear()
+        await state.set_state(SystemSettingStates.waiting_max_assistants)
+        if callback.message is not None:
+            await callback.message.answer("请输入新的协助人员上限（0~50 的整数）：")
+        await callback.answer()
+
+    @router.message(SystemSettingStates.waiting_max_assistants)
+    async def msg_mgmt_settings_max_asst(
+        message: Message,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+        bot_id: int | None = None,
+    ) -> None:
+        if message.chat.type != "private":
+            return
+        admin_user_id = await _require_admin_user_id(message.from_user, session_factory)
+        if admin_user_id is None:
+            await state.clear()
+            await message.answer("无权限访问管理后台。")
+            return
+        raw = (message.text or "").strip()
+        if not raw.isascii() or not raw.isdigit() or not (0 <= int(raw) <= 50):
+            await message.answer("请输入 0~50 之间的整数：")
+            return
+        val = int(raw)
+        await state.clear()
+        async with session_factory() as session:
+            await AuditService(session).upsert_system_setting(
+                setting_key=MAX_ASSISTANTS_SETTING_KEY,
+                setting_value={"value": val},
+                operator_id=admin_user_id,
+                source_info={"channel": "management_bot", "bot_id": bot_id},
+            )
+        await message.answer(
+            f"✅ 已将 max_assistants_per_bot 更新为 {val} 并记录审计日志。",
+            reply_markup=build_settings_menu_keyboard(),
+        )
+
+    @router.callback_query(F.data.startswith("mgmt:settings:tasks:"))
+    async def cb_mgmt_settings_tasks(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            page = max(int((callback.data or "").split(":")[3]), 1)
+        except (IndexError, ValueError):
+            await callback.answer("无效的页码。", show_alert=True)
+            return
+        async with session_factory() as session:
+            res = await TaskRecoveryService(session_factory=session_factory).list_tasks(
+                session, operator_id=admin_user_id, page=page, page_size=PAGE_SIZE
+            )
+        total_pages = max(ceil(res.total / PAGE_SIZE), 1)
+        lines = [f"⏰ 定时任务列表（第 {page}/{total_pages} 页，共 {res.total} 条）"]
+        if not res.items:
+            lines.append("暂无定时任务记录。")
+        for t in res.items:
+            lines.append(
+                f"• #{t.id} [{t.task_status}] {t.task_type} (ref={t.reference_id}, retry={t.retry_count}/{t.max_retries})"
+            )
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines),
+                reply_markup=build_tasks_list_keyboard(
+                    tasks=res.items, page=page, total_pages=total_pages
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:settings:task_retry:"))
+    async def cb_mgmt_settings_task_retry(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            task_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的任务 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                task = await TaskRecoveryService(
+                    session_factory=session_factory
+                ).retry_failed_task(
+                    session,
+                    task_id=task_id,
+                    operator_id=admin_user_id,
+                    source_info={"channel": "management_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 任务 #{task.id} 已重置为 PENDING 等待重新执行。",
+                reply_markup=build_settings_menu_keyboard(),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgmt:settings:recover")
+    async def cb_mgmt_settings_recover(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+        bot_manager: Any = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        report = await TaskRecoveryService(
+            session_factory=session_factory,
+            publisher=bot_manager,
+            offer_notifier=bot_manager,
+        ).run_recovery_sweep(
+            worker_id=f"mgmt-bot-{admin_user_id}",
+            operator_id=admin_user_id,
+            source_info={"channel": "management_bot", "bot_id": bot_id},
+        )
+        text = (
+            "🔄 任务与滞留状态恢复完成\n\n"
+            f"回收租约超时任务：{report.stale_tasks_reclaimed}\n"
+            f"红包任务：认领 {report.packet_tasks_claimed} / 完成 {report.packet_tasks_completed} / 失败 {report.packet_tasks_failed}\n"
+            f"轮次任务：认领 {report.round_tasks_claimed} / 完成 {report.round_tasks_completed} / 失败 {report.round_tasks_failed}\n"
+            f"滞留红包：发现 {report.stranded_packets_found} / 恢复 {report.stranded_packets_recovered} / 失败 {report.stranded_packets_failed}\n"
+            f"滞留轮次：发现 {report.stranded_rounds_found} / 恢复 {report.stranded_rounds_recovered} / 失败 {report.stranded_rounds_failed}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(text, reply_markup=build_settings_menu_keyboard())
+        await callback.answer()
+
+    # ------------------------------------------------------------------ #
+    # Phase 7: Audit Logs
+    # ------------------------------------------------------------------ #
+    @router.callback_query(
+        (F.data == "mgmt:audit") | F.data.startswith("mgmt:audit:list:")
+    )
+    async def cb_mgmt_audit_list(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        state: FSMContext,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        await state.clear()
+        raw = callback.data or ""
+        page = 1
+        if raw.startswith("mgmt:audit:list:"):
+            try:
+                page = max(int(raw.split(":")[3]), 1)
+            except (IndexError, ValueError):
+                await callback.answer("无效的页码。", show_alert=True)
+                return
+        async with session_factory() as session:
+            res = await AuditService(session).list_audit_logs(
+                operator_id=admin_user_id, page=page, page_size=PAGE_SIZE
+            )
+        total_pages = max(ceil(res.total / PAGE_SIZE), 1)
+        lines = [f"📝 操作审计日志（第 {page}/{total_pages} 页，共 {res.total} 条）"]
+        if not res.items:
+            lines.append("暂无审计日志。")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines),
+                reply_markup=build_audit_list_keyboard(
+                    logs=res.items, page=page, total_pages=total_pages
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:audit:detail:"))
+    async def cb_mgmt_audit_detail(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            log_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的日志 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                log = await AuditService(session).get_audit_log(
+                    log_id, operator_id=admin_user_id
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        before_str = (
+            json.dumps(log.before_data, ensure_ascii=False)
+            if log.before_data is not None
+            else "无"
+        )
+        after_str = (
+            json.dumps(log.after_data, ensure_ascii=False)
+            if log.after_data is not None
+            else "无"
+        )
+        text = (
+            f"📝 审计日志详情 #{log.id}\n\n"
+            f"操作类型：{log.action_type}\n"
+            f"操作人 ID：{log.operator_id or 'SYSTEM'}\n"
+            f"目标对象：{log.target_type}:{log.target_id}\n"
+            f"关联流水 ID：{log.transaction_id or '无'}\n"
+            f"时间：{log.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+            f"修改前：{before_str}\n"
+            f"修改后：{after_str}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(text, reply_markup=build_audit_back_keyboard())
+        await callback.answer()
 
     return router
+

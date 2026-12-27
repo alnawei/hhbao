@@ -154,3 +154,115 @@ class TaskRepository:
         if task_type is not None:
             stmt = stmt.where(ScheduledTask.task_type == task_type.value)
         return list((await self._session.execute(stmt)).scalars().all())
+
+    async def get_by_id(self, task_id: int) -> ScheduledTask | None:
+        return await self._session.get(ScheduledTask, task_id)
+
+    async def list_tasks(
+        self,
+        *,
+        task_type: ScheduledTaskType | None = None,
+        task_status: ScheduledTaskStatus | None = None,
+        reference_id: int | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[ScheduledTask], int]:
+        filters = []
+        if task_type is not None:
+            filters.append(ScheduledTask.task_type == task_type.value)
+        if task_status is not None:
+            filters.append(ScheduledTask.task_status == task_status.value)
+        if reference_id is not None:
+            filters.append(ScheduledTask.reference_id == reference_id)
+
+        count_stmt = select(func.count(ScheduledTask.id))
+        if filters:
+            count_stmt = count_stmt.where(*filters)
+        total = int((await self._session.execute(count_stmt)).scalar_one())
+
+        offset = (page - 1) * page_size
+        stmt = (
+            select(ScheduledTask)
+            .order_by(ScheduledTask.id.desc())
+            .offset(offset)
+            .limit(page_size)
+        )
+        if filters:
+            stmt = stmt.where(*filters)
+        rows = list((await self._session.execute(stmt)).scalars().all())
+        return rows, total
+
+    async def list_stale_running_tasks(
+        self,
+        *,
+        now: datetime,
+        lease_timeout_seconds: int = 120,
+        limit: int = 50,
+    ) -> list[ScheduledTask]:
+        stale_cutoff = now - timedelta(seconds=lease_timeout_seconds)
+        stmt = (
+            select(ScheduledTask)
+            .where(
+                ScheduledTask.task_status == ScheduledTaskStatus.RUNNING.value,
+                ScheduledTask.locked_at.is_not(None),
+                ScheduledTask.locked_at <= stale_cutoff,
+            )
+            .order_by(ScheduledTask.locked_at.asc(), ScheduledTask.id.asc())
+            .limit(limit)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def requeue_stale_running_tasks(
+        self,
+        *,
+        now: datetime,
+        lease_timeout_seconds: int = 120,
+        limit: int = 50,
+    ) -> int:
+        stale_cutoff = now - timedelta(seconds=lease_timeout_seconds)
+        stmt = (
+            select(ScheduledTask)
+            .where(
+                ScheduledTask.task_status == ScheduledTaskStatus.RUNNING.value,
+                ScheduledTask.locked_at.is_not(None),
+                ScheduledTask.locked_at <= stale_cutoff,
+            )
+            .order_by(ScheduledTask.locked_at.asc(), ScheduledTask.id.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        stale_tasks = list((await self._session.execute(stmt)).scalars().all())
+        for task in stale_tasks:
+            task.task_status = ScheduledTaskStatus.PENDING.value
+            task.locked_by = None
+            task.locked_at = None
+            task.next_retry_at = now
+        if stale_tasks:
+            await self._session.flush()
+        await self._session.commit()
+        return len(stale_tasks)
+
+    async def reset_failed_task_for_retry(
+        self, task_id: int, *, now: datetime
+    ) -> ScheduledTask | None:
+        stmt = select(ScheduledTask).where(ScheduledTask.id == task_id).with_for_update()
+        task = (await self._session.execute(stmt)).scalar_one_or_none()
+        if task is None or task.task_status != ScheduledTaskStatus.FAILED.value:
+            return None
+        task.task_status = ScheduledTaskStatus.PENDING.value
+        task.next_retry_at = now
+        task.locked_by = None
+        task.locked_at = None
+        task.last_error = None
+        await self._session.flush()
+        return task
+
+    async def list_failed_tasks(self, *, limit: int = 50) -> list[ScheduledTask]:
+        stmt = (
+            select(ScheduledTask)
+            .where(ScheduledTask.task_status == ScheduledTaskStatus.FAILED.value)
+            .order_by(ScheduledTask.id.desc())
+            .limit(limit)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+

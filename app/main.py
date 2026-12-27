@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from app.api import admin_ops as admin_ops_api
 from app.api import bots as bots_api
 from app.api import groups as groups_api
 from app.api import invitations as invitations_api
@@ -29,6 +30,7 @@ from app.core.logging import configure_logging, get_logger
 from app.core.redis import check_redis_health, create_redis_client
 from app.core.security import TokenCipher
 from app.models.enums import BotRuntimeStatus
+from app.services.task_recovery_service import TaskRecoveryService
 from app.tasks.packet_tasks import PacketTaskProcessor, PacketTaskRunner
 from app.tasks.round_tasks import RoundTaskProcessor
 
@@ -68,9 +70,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             publisher=bot_manager,
             offer_notifier=bot_manager,
         )
+        recovery_service = TaskRecoveryService(
+            session_factory=session_factory,
+            publisher=bot_manager,
+            offer_notifier=bot_manager,
+        )
         task_runner = PacketTaskRunner(
             task_processor,
             round_processor=round_processor,
+            recovery_service=recovery_service,
             poll_interval_seconds=active_settings.task_poll_interval_seconds,
         )
 
@@ -83,6 +91,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.bot_manager = bot_manager
         app.state.packet_task_processor = task_processor
         app.state.round_task_processor = round_processor
+        app.state.task_recovery_service = recovery_service
         app.state.packet_task_runner = task_runner
 
         if active_settings.bot_autostart:
@@ -110,7 +119,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=active_settings.app_name,
-        version="0.6.0",
+        version="0.7.0",
         lifespan=lifespan,
     )
     register_exception_handlers(app)
@@ -122,6 +131,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(rounds_api.router)
     app.include_router(staff_api.router)
     app.include_router(invitations_api.router)
+    app.include_router(admin_ops_api.router)
     app.include_router(webhooks_api.router)
 
     @app.get("/health", tags=["system"])

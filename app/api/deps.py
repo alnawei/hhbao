@@ -6,8 +6,10 @@ from fastapi import Depends, Header, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bots.manager import BotManager
-from app.core.database import get_db_session
+from app.core.database import create_session_factory, get_db_session
 from app.core.exceptions import AuthenticationError, PermissionDeniedError, ValidationError
+from app.services.alert_service import AlertService
+from app.services.audit_service import AuditService
 from app.services.bot_service import BotService
 from app.services.claim_service import ClaimService
 from app.services.group_service import GroupService
@@ -18,6 +20,8 @@ from app.services.point_service import PointService
 from app.services.round_service import RoundService
 from app.services.staff_fund_service import StaffFundService
 from app.services.staff_service import StaffService
+from app.services.statistics_service import StatisticsService
+from app.services.task_recovery_service import TaskRecoveryService
 from app.services.user_service import UserService
 
 
@@ -134,6 +138,43 @@ def get_round_service(
     bot_manager = getattr(request.app.state, "bot_manager", None)
     return RoundService(
         session,
+        publisher=bot_manager,
+        offer_notifier=bot_manager,
+    )
+
+
+def get_statistics_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> StatisticsService:
+    """Construct a StatisticsService bound to the request session."""
+    return StatisticsService(session)
+
+
+def get_audit_service(
+    session: AsyncSession = Depends(get_db_session),
+) -> AuditService:
+    """Construct an AuditService bound to the request session."""
+    return AuditService(session)
+
+
+def get_alert_service() -> AlertService:
+    """Construct an AlertService instance."""
+    return AlertService()
+
+
+def get_task_recovery_service(request: Request) -> TaskRecoveryService:
+    """Return the app-scoped TaskRecoveryService (or lazily construct one for ASGI test apps)."""
+    existing: TaskRecoveryService | None = getattr(
+        request.app.state, "task_recovery_service", None
+    )
+    if existing is not None:
+        return existing
+    sf = getattr(request.app.state, "session_factory", None)
+    if sf is None:
+        sf = create_session_factory(request.app.state.db_engine)
+    bot_manager = getattr(request.app.state, "bot_manager", None)
+    return TaskRecoveryService(
+        session_factory=sf,
         publisher=bot_manager,
         offer_notifier=bot_manager,
     )

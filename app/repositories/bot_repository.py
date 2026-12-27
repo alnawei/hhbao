@@ -180,3 +180,29 @@ class BotRepository:
             )
         )
         return int((await self._session.execute(stmt)).scalar_one())
+
+    async def list_active_admin_telegram_ids(self) -> list[int]:
+        """Return Telegram user IDs of all active platform administrators."""
+        stmt = (
+            select(User.telegram_user_id)
+            .join(AdminUser, AdminUser.user_id == User.id)
+            .where(
+                AdminUser.status == AdminStatus.ACTIVE.value,
+                User.status == UserStatus.ACTIVE.value,
+            )
+            .order_by(User.id.asc())
+        )
+        return [int(tid) for tid in (await self._session.execute(stmt)).scalars().all()]
+
+    async def list_error_bots(self) -> list[TelegramBot]:
+        """Return active Bots currently reporting ERROR runtime_status."""
+        stmt = (
+            select(TelegramBot)
+            .where(
+                TelegramBot.status == BotStatus.ACTIVE.value,
+                TelegramBot.runtime_status == BotRuntimeStatus.ERROR.value,
+            )
+            .order_by(TelegramBot.id.asc())
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+

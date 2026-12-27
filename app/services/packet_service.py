@@ -968,8 +968,8 @@ class PacketService:
                 refunded_points=ZERO,
                 is_duplicate=True,
             )
-        if packet.status != PacketStatus.ACTIVE.value:
-            raise ConflictError("Only ACTIVE red packets can expire")
+        if packet.status not in {PacketStatus.ACTIVE.value, PacketStatus.SETTLING.value}:
+            raise ConflictError("Only ACTIVE or SETTLING red packets can expire")
         if current_now < _normalize_utc(packet.expires_at):
             raise ValidationError("Red packet has not expired yet")
         if await self._packet_repo.has_gift_round(packet.id):

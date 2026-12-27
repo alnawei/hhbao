@@ -285,3 +285,49 @@ class RoundRepository:
             .limit(limit)
         )
         return [int(rid) for rid in (await self._session.execute(stmt)).scalars().all()]
+
+    async def list_overdue_active_round_ids(
+        self,
+        *,
+        now: datetime,
+        limit: int = 50,
+    ) -> list[int]:
+        stmt = (
+            select(GiftRound.id)
+            .where(
+                GiftRound.round_status == RoundStatus.ACTIVE.value,
+                GiftRound.expires_at <= now,
+            )
+            .order_by(GiftRound.id.asc())
+            .limit(limit)
+        )
+        return [int(rid) for rid in (await self._session.execute(stmt)).scalars().all()]
+
+    async def list_overdue_offered_round_ids(
+        self,
+        *,
+        now: datetime,
+        limit: int = 50,
+    ) -> list[int]:
+        stmt = (
+            select(GiftRound.id)
+            .where(
+                GiftRound.round_status == RoundStatus.SUCCESS.value,
+                GiftRound.next_round_status == NextRoundStatus.OFFERED.value,
+                GiftRound.next_round_offer_expires_at.is_not(None),
+                GiftRound.next_round_offer_expires_at <= now,
+            )
+            .order_by(GiftRound.id.asc())
+            .limit(limit)
+        )
+        return [int(rid) for rid in (await self._session.execute(stmt)).scalars().all()]
+
+    async def list_failed_next_rounds(self, *, limit: int = 50) -> list[GiftRound]:
+        stmt = (
+            select(GiftRound)
+            .where(GiftRound.next_round_status == NextRoundStatus.FAILED.value)
+            .order_by(GiftRound.id.desc())
+            .limit(limit)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+

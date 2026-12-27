@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.bot import TelegramGroup
@@ -201,3 +201,63 @@ class PacketRepository:
     async def has_gift_round(self, packet_id: int) -> bool:
         stmt = select(GiftRound.id).where(GiftRound.packet_id == packet_id)
         return (await self._session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def list_stranded_publish_packet_ids(
+        self,
+        *,
+        stale_cutoff: datetime,
+        limit: int = 50,
+    ) -> list[int]:
+        stmt = (
+            select(RedPacket.id)
+            .where(
+                RedPacket.status.in_(
+                    (
+                        PacketStatus.PUBLISHING.value,
+                        PacketStatus.PENDING_PUBLISH.value,
+                    )
+                ),
+                RedPacket.updated_at <= stale_cutoff,
+            )
+            .order_by(RedPacket.id.asc())
+            .limit(limit)
+        )
+        return [int(pid) for pid in (await self._session.execute(stmt)).scalars().all()]
+
+    async def list_overdue_active_non_round_packet_ids(
+        self,
+        *,
+        now: datetime,
+        stale_cutoff: datetime,
+        limit: int = 50,
+    ) -> list[int]:
+        has_round = exists(select(GiftRound.id).where(GiftRound.packet_id == RedPacket.id))
+        stmt = (
+            select(RedPacket.id)
+            .where(
+                or_(
+                    and_(
+                        RedPacket.status == PacketStatus.ACTIVE.value,
+                        RedPacket.expires_at <= now,
+                    ),
+                    and_(
+                        RedPacket.status == PacketStatus.SETTLING.value,
+                        RedPacket.updated_at <= stale_cutoff,
+                    ),
+                ),
+                ~has_round,
+            )
+            .order_by(RedPacket.id.asc())
+            .limit(limit)
+        )
+        return [int(pid) for pid in (await self._session.execute(stmt)).scalars().all()]
+
+    async def list_failed_packets(self, *, limit: int = 50) -> list[RedPacket]:
+        stmt = (
+            select(RedPacket)
+            .where(RedPacket.status == PacketStatus.PUBLISH_FAILED.value)
+            .order_by(RedPacket.id.desc())
+            .limit(limit)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+
