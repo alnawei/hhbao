@@ -14,6 +14,7 @@ from app.services.group_service import GroupService
 from app.services.packet_service import PacketService
 from app.services.permission_service import PermissionService
 from app.services.point_service import PointService
+from app.services.round_service import RoundService
 from app.services.staff_fund_service import StaffFundService
 from app.services.user_service import UserService
 
@@ -100,10 +101,25 @@ def get_claim_service(
     request: Request,
     session: AsyncSession = Depends(get_db_session),
 ) -> ClaimService:
-    """Construct a ClaimService wired with BotManager as Telegram message editor."""
+    """Construct a ClaimService wired with BotManager as publisher and offer notifier."""
+    bot_manager = getattr(request.app.state, "bot_manager", None)
     return ClaimService(
         session,
-        publisher=getattr(request.app.state, "bot_manager", None),
+        publisher=bot_manager,
+        offer_notifier=bot_manager,
+    )
+
+
+def get_round_service(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> RoundService:
+    """Construct a RoundService wired with BotManager as publisher and private offer notifier."""
+    bot_manager = getattr(request.app.state, "bot_manager", None)
+    return RoundService(
+        session,
+        publisher=bot_manager,
+        offer_notifier=bot_manager,
     )
 
 

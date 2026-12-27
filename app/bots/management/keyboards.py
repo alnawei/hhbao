@@ -4,6 +4,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.schemas.group import GroupResponse
 from app.schemas.packet import PacketDetailResponse
+from app.schemas.round import RoundDetailResponse
 from app.schemas.user import UserDetailResponse
 
 
@@ -282,6 +283,7 @@ def build_packet_management_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📋 红包列表", callback_data="mgmt:packets:list:1")],
+            [InlineKeyboardButton(text="🎁 礼包轮次", callback_data="mgmt:rounds:list:1")],
             [InlineKeyboardButton(text="⬅️ 返回主菜单", callback_data="mgmt:home")],
         ]
     )
@@ -411,4 +413,53 @@ def build_confirm_welfare_keyboard(confirm_token: str) -> InlineKeyboardMarkup:
             ]
         ]
     )
+
+
+def build_round_list_keyboard(
+    *,
+    rounds: list[RoundDetailResponse],
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for r in rounds:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"#{r.id} {r.round_no[-6:]} {r.round_status.value}/{r.next_round_status.value}",
+                    callback_data=f"mgmt:round:detail:{r.id}",
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav.append(
+            InlineKeyboardButton(text="⬅️ 上一页", callback_data=f"mgmt:rounds:list:{page - 1}")
+        )
+    if page < total_pages:
+        nav.append(
+            InlineKeyboardButton(text="下一页 ➡️", callback_data=f"mgmt:rounds:list:{page + 1}")
+        )
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="⬅️ 返回红包管理", callback_data="mgmt:packets")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_round_detail_keyboard(
+    round_id: int,
+    *,
+    is_active: bool,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if is_active:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔒 提前锁定", callback_data=f"mgmt:round:lock:{round_id}"
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="⬅️ 返回轮次列表", callback_data="mgmt:rounds:list:1")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 

@@ -468,3 +468,60 @@ class StaffFundService:
 
         await self._refresh_updated_at(account)
         return StaffFundOperationResult(record=rec, account=account, is_duplicate=False)
+
+    async def return_round_unclaimed(
+        self,
+        *,
+        staff_id: int,
+        amount: Decimal | str | int,
+        idempotency_key: str,
+        reference_id: int,
+        reason: str | None = None,
+        commit: bool = True,
+    ) -> StaffFundOperationResult:
+        """Return unclaimed gift round balance to staff gift fund available_balance."""
+        clean_key = _validate_key(idempotency_key)
+        parsed = parse_decimal_amount(amount, field_name="amount")
+        account = await self._repo.get_account_for_update_by_staff_id(staff_id)
+        dup = await self._check_duplicate(
+            idempotency_key=clean_key,
+            fund_account_id=account.id,
+            record_type=StaffFundRecordType.ROUND_UNCLAIMED_RETURN,
+            expected_amount=parsed,
+            account=account,
+        )
+        if dup is not None:
+            return dup
+
+        avail_before = Decimal(account.available_balance).quantize(TWO_PLACES)
+        frozen_before = Decimal(account.frozen_balance).quantize(TWO_PLACES)
+        avail_after = (avail_before + parsed).quantize(TWO_PLACES)
+        try:
+            account.available_balance = avail_after
+            rec = await self._repo.create_record(
+                record_no=_generate_record_no(),
+                idempotency_key=clean_key,
+                fund_account_id=account.id,
+                staff_id=account.staff_id,
+                record_type=StaffFundRecordType.ROUND_UNCLAIMED_RETURN.value,
+                amount=parsed,
+                available_before=avail_before,
+                available_after=avail_after,
+                frozen_before=frozen_before,
+                frozen_after=frozen_before,
+                reference_type="GIFT_ROUND",
+                reference_id=reference_id,
+                reason=reason or "礼包轮次未领取余额退回工作人员礼包资金账户",
+            )
+            if commit:
+                await self._session.commit()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            raise IdempotencyConflictError("Duplicate staff fund idempotency_key") from exc
+        except Exception:
+            await self._session.rollback()
+            raise
+
+        await self._refresh_updated_at(account)
+        return StaffFundOperationResult(record=rec, account=account, is_duplicate=False)
+

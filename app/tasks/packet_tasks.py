@@ -88,16 +88,18 @@ class PacketTaskProcessor:
 
 
 class PacketTaskRunner:
-    """Optional background polling runner for persistent packet tasks."""
+    """Optional background polling runner for persistent packet and gift round tasks."""
 
     def __init__(
         self,
         processor: PacketTaskProcessor,
         *,
+        round_processor: object | None = None,
         poll_interval_seconds: float = 2.0,
         worker_id: str = "app-packet-runner",
     ) -> None:
         self._processor = processor
+        self._round_processor = round_processor
         self._poll_interval_seconds = max(0.5, poll_interval_seconds)
         self._worker_id = worker_id
         self._task: asyncio.Task[None] | None = None
@@ -118,9 +120,23 @@ class PacketTaskRunner:
         self._task = None
 
     async def _loop(self) -> None:
+        if self._round_processor is not None:
+            try:
+                await self._round_processor.recover_stranded_rounds()  # type: ignore[attr-defined]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "round_startup_recovery_failed",
+                    error_type=type(exc).__name__,
+                )
         while not self._stopped.is_set():
             try:
                 await self._processor.process_due_tasks(worker_id=self._worker_id)
+                if self._round_processor is not None:
+                    await self._round_processor.process_due_tasks(  # type: ignore[attr-defined]
+                        worker_id=self._worker_id
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

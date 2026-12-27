@@ -26,9 +26,12 @@ from app.models.enums import (
     GroupPermissionCode,
     GroupRoleName,
     GroupStatus,
+    NextRoundStatus,
     PacketStatus,
     PacketType,
     PointTransactionType,
+    RoundEventType,
+    RoundStatus,
     ScheduledTaskType,
     UserStatus,
 )
@@ -39,6 +42,7 @@ from app.repositories.bot_repository import BotRepository
 from app.repositories.group_repository import GroupRepository
 from app.repositories.packet_repository import PacketRepository
 from app.repositories.permission_repository import PermissionRepository
+from app.repositories.round_repository import RoundRepository
 from app.repositories.staff_fund_repository import StaffFundRepository
 from app.repositories.task_repository import TaskRepository
 from app.repositories.user_repository import UserRepository
@@ -88,6 +92,11 @@ class TelegramPacketPublisher(Protocol):
 def _generate_packet_no() -> str:
     stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
     return f"PKT{stamp}{secrets.token_hex(4).upper()}"
+
+
+def _generate_round_no() -> str:
+    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+    return f"RND{stamp}{secrets.token_hex(4).upper()}"
 
 
 def _normalize_utc(dt: datetime) -> datetime:
@@ -214,6 +223,7 @@ class PacketService:
         self._point_service = PointService(session)
         self._staff_fund_repo = StaffFundRepository(session)
         self._staff_fund_service = StaffFundService(session)
+        self._round_repo = RoundRepository(session)
         self._task_repo = TaskRepository(session)
         self._audit_repo = AuditRepository(session)
         self._publisher = publisher
@@ -238,10 +248,10 @@ class PacketService:
         idempotency_key: str,
         is_scheduled_freeze: bool,
         reason: str,
-    ) -> None:
+    ) -> tuple[int | None, int | None]:
         if packet.funding_source_type == FundingSourceType.STAFF_FUND_ACCOUNT.value:
             if is_scheduled_freeze:
-                await self._staff_fund_service.refund_scheduled_freeze(
+                sfr_res = await self._staff_fund_service.refund_scheduled_freeze(
                     fund_account_id=packet.funding_source_id,
                     amount=amount,
                     idempotency_key=idempotency_key,
@@ -250,7 +260,7 @@ class PacketService:
                     commit=False,
                 )
             else:
-                await self._staff_fund_service.refund_packet(
+                sfr_res = await self._staff_fund_service.refund_packet(
                     fund_account_id=packet.funding_source_id,
                     amount=amount,
                     idempotency_key=idempotency_key,
@@ -258,10 +268,10 @@ class PacketService:
                     reason=reason,
                     commit=False,
                 )
-            return
+            return None, sfr_res.record.id
 
         if is_scheduled_freeze:
-            await self._point_service.release_frozen_points(
+            pt_res = await self._point_service.release_frozen_points(
                 user_id=packet.funding_source_id,
                 amount=amount,
                 transaction_type=PointTransactionType.SCHEDULED_PACKET_CANCEL_REFUND,
@@ -273,7 +283,7 @@ class PacketService:
                 commit=False,
             )
         else:
-            await self._point_service.credit_available_points(
+            pt_res = await self._point_service.credit_available_points(
                 user_id=packet.funding_source_id,
                 amount=amount,
                 transaction_type=PointTransactionType.PACKET_REFUND,
@@ -284,6 +294,7 @@ class PacketService:
                 credit_earned=False,
                 commit=False,
             )
+        return pt_res.transaction.id, None
 
     async def create_packet(
         self,
@@ -418,8 +429,10 @@ class PacketService:
         if creator.status != UserStatus.ACTIVE.value:
             raise AccountFrozenError("账户当前处于冻结状态，无法创建红包。")
 
-        # Step 8: Resolve funding source
+        # Step 8: Resolve funding source (and round staff if gift round is enabled)
         active_staff = None
+        should_create_round = packet_type == PacketType.NORMAL and bool(config.enable_gift_round)
+        round_staff_id: int | None = None
         if packet_type == PacketType.WELFARE:
             funding_source_type = FundingSourceType.ADMIN_ACCOUNT
             funding_source_id = creator_user_id
@@ -438,7 +451,19 @@ class PacketService:
                 funding_source_type = FundingSourceType.USER_ACCOUNT
                 funding_source_id = creator_user_id
 
-        # Step 9: Atomically create RedPacket + config_snapshot + debit/pre-freeze + task + audit
+        if should_create_round:
+            round_staff_id = (
+                active_staff.id
+                if active_staff is not None
+                else await self._round_repo.resolve_group_primary_staff_id(group.id)
+            )
+            if round_staff_id is None:
+                raise ConflictError(
+                    "开启礼包接龙的群组必须先配置至少一名有效工作人员以承接未领取余额退回。"
+                )
+            await self._staff_fund_repo.ensure_fund_account(round_staff_id)
+
+        # Step 9: Atomically create RedPacket + config_snapshot + debit/pre-freeze + optional GiftRound + task + audit
         is_scheduled = normalized_scheduled_at is not None
         initial_status = PacketStatus.SCHEDULED if is_scheduled else PacketStatus.PENDING_PUBLISH
         base_time = normalized_scheduled_at if normalized_scheduled_at is not None else current_now
@@ -466,10 +491,12 @@ class PacketService:
             )
 
             ledger_key = f"pkt_create:{clean_key}"
+            funding_tx_id: int | None = None
+            funding_sfr_id: int | None = None
             if funding_source_type == FundingSourceType.STAFF_FUND_ACCOUNT:
                 assert active_staff is not None
                 if is_scheduled:
-                    await self._staff_fund_service.freeze_for_scheduled_packet(
+                    sfr_res = await self._staff_fund_service.freeze_for_scheduled_packet(
                         staff_id=active_staff.id,
                         amount=parsed_points,
                         idempotency_key=ledger_key,
@@ -478,7 +505,7 @@ class PacketService:
                         commit=False,
                     )
                 else:
-                    await self._staff_fund_service.debit_for_packet_create(
+                    sfr_res = await self._staff_fund_service.debit_for_packet_create(
                         staff_id=active_staff.id,
                         amount=parsed_points,
                         idempotency_key=ledger_key,
@@ -486,9 +513,10 @@ class PacketService:
                         reason=f"创建红包 {packet.packet_no}",
                         commit=False,
                     )
+                funding_sfr_id = sfr_res.record.id
             else:
                 if is_scheduled:
-                    await self._point_service.freeze_available_points(
+                    pt_res = await self._point_service.freeze_available_points(
                         user_id=creator_user_id,
                         amount=parsed_points,
                         transaction_type=PointTransactionType.SCHEDULED_PACKET_FREEZE,
@@ -499,7 +527,7 @@ class PacketService:
                         commit=False,
                     )
                 else:
-                    await self._point_service.debit_available_points(
+                    pt_res = await self._point_service.debit_available_points(
                         user_id=creator_user_id,
                         amount=parsed_points,
                         transaction_type=PointTransactionType.PACKET_CREATE,
@@ -509,6 +537,38 @@ class PacketService:
                         reference_id=packet.id,
                         commit=False,
                     )
+                funding_tx_id = pt_res.transaction.id
+
+            if should_create_round:
+                assert round_staff_id is not None
+                gift_round = await self._round_repo.create_round(
+                    round_no=_generate_round_no(),
+                    packet_id=packet.id,
+                    group_id=group.id,
+                    staff_id=round_staff_id,
+                    funding_source_type=funding_source_type.value,
+                    funding_source_id=funding_source_id,
+                    total_amount=parsed_points,
+                    expires_at=expires_at,
+                    parent_round_id=None,
+                    round_status=RoundStatus.PENDING,
+                    next_round_status=NextRoundStatus.NOT_AVAILABLE,
+                )
+                await self._round_repo.append_event(
+                    round_id=gift_round.id,
+                    event_type=RoundEventType.ROUND_CREATED,
+                    event_data={
+                        "round_no": gift_round.round_no,
+                        "packet_id": packet.id,
+                        "packet_no": packet.packet_no,
+                        "total_amount": format_points(parsed_points),
+                        "funding_source_type": funding_source_type.value,
+                        "funding_source_id": funding_source_id,
+                    },
+                    idempotency_key=f"evt:round_created:{gift_round.id}",
+                    point_transaction_id=funding_tx_id,
+                    staff_fund_record_id=funding_sfr_id,
+                )
 
             if is_scheduled and normalized_scheduled_at is not None:
                 await self._task_repo.enqueue_task(
@@ -538,6 +598,7 @@ class PacketService:
                     if normalized_scheduled_at
                     else None,
                     "status": initial_status.value,
+                    "enable_gift_round": should_create_round,
                 },
                 source_info=source_info,
             )
@@ -565,7 +626,8 @@ class PacketService:
             raise ConfigurationError("Telegram packet publisher is not configured")
         publish_now = _normalize_utc(now) if now is not None else datetime.now(UTC)
 
-        # Phase A: lock packet, check idempotent terminal state, mark PUBLISHING, commit
+        # Phase A: lock GiftRound (if any) -> RedPacket, check idempotent terminal state, mark PUBLISHING
+        gift_round = await self._round_repo.get_by_packet_id_for_update(packet_id)
         packet = await self._packet_repo.get_by_id_for_update(packet_id)
         if packet is None:
             raise NotFoundError(f"Red packet {packet_id} not found")
@@ -589,7 +651,14 @@ class PacketService:
         )
         expire_minutes = int(packet.config_snapshot.get("expire_minutes", 10))
         card_text = render_packet_card_text(packet, creator_display, expire_minutes)
-        card_markup = build_packet_card_keyboard(packet.id, is_active=True)
+        if gift_round is not None:
+            from app.services.round_service import build_round_progress_keyboard
+
+            card_markup = build_round_progress_keyboard(
+                packet.id, gift_round.id, is_active=True
+            )
+        else:
+            card_markup = build_packet_card_keyboard(packet.id, is_active=True)
         target_bot_id = packet.bot_id
         target_chat_id = packet.telegram_chat_id
 
@@ -609,12 +678,15 @@ class PacketService:
         except Exception as exc:
             send_error = exc
 
-        # Phase C: re-lock and apply outcome atomically
+        # Phase C: re-lock GiftRound (if any) -> RedPacket and apply outcome atomically
+        gift_round = await self._round_repo.get_by_packet_id_for_update(packet_id)
         packet = await self._packet_repo.get_by_id_for_update(packet_id)
         assert packet is not None
         if packet.status in {
             PacketStatus.ACTIVE.value,
             PacketStatus.COMPLETED.value,
+            PacketStatus.EXPIRED.value,
+            PacketStatus.REFUNDED.value,
             PacketStatus.CANCELLED.value,
             PacketStatus.PUBLISH_FAILED.value,
         }:
@@ -648,13 +720,65 @@ class PacketService:
             packet.telegram_message_id = message_id
             packet.status = PacketStatus.ACTIVE.value
             packet.failure_reason = None
-            await self._task_repo.enqueue_task(
-                task_type=ScheduledTaskType.PACKET_EXPIRE,
-                reference_id=packet.id,
-                idempotency_key=f"task:pkt_expire:{packet.id}",
-                scheduled_at=packet.expires_at,
-                payload={"packet_no": packet.packet_no},
-            )
+            if gift_round is not None:
+                gift_round.round_status = RoundStatus.ACTIVE.value
+                gift_round.started_at = publish_now
+                gift_round.expires_at = packet.expires_at
+                await self._round_repo.append_event(
+                    round_id=gift_round.id,
+                    event_type=RoundEventType.ROUND_STARTED,
+                    event_data={
+                        "round_no": gift_round.round_no,
+                        "packet_id": packet.id,
+                        "telegram_message_id": message_id,
+                        "expires_at": packet.expires_at.isoformat(),
+                    },
+                    idempotency_key=f"evt:round_started:{gift_round.id}",
+                )
+                await self._task_repo.enqueue_task(
+                    task_type=ScheduledTaskType.ROUND_EXPIRE,
+                    reference_id=gift_round.id,
+                    idempotency_key=f"task:round_expire:{gift_round.id}",
+                    scheduled_at=packet.expires_at,
+                    payload={"round_no": gift_round.round_no, "packet_id": packet.id},
+                )
+                if gift_round.parent_round_id is not None:
+                    parent_round = await self._round_repo.get_by_id_for_update(
+                        gift_round.parent_round_id
+                    )
+                    if parent_round is not None:
+                        parent_round.next_round_id = gift_round.id
+                        parent_round.next_round_status = NextRoundStatus.CREATED.value
+                        parent_round.round_status = RoundStatus.COMPLETED.value
+                        parent_round.ended_at = publish_now
+                        await self._round_repo.append_event(
+                            round_id=parent_round.id,
+                            event_type=RoundEventType.NEXT_ROUND_CREATED,
+                            event_data={
+                                "next_round_id": gift_round.id,
+                                "next_round_no": gift_round.round_no,
+                                "packet_id": packet.id,
+                            },
+                            idempotency_key=f"evt:next_created:{parent_round.id}",
+                        )
+                        await self._round_repo.append_event(
+                            round_id=parent_round.id,
+                            event_type=RoundEventType.ROUND_COMPLETED,
+                            event_data={
+                                "round_no": parent_round.round_no,
+                                "next_round_status": NextRoundStatus.CREATED.value,
+                                "next_round_id": gift_round.id,
+                            },
+                            idempotency_key=f"evt:round_completed:{parent_round.id}",
+                        )
+            else:
+                await self._task_repo.enqueue_task(
+                    task_type=ScheduledTaskType.PACKET_EXPIRE,
+                    reference_id=packet.id,
+                    idempotency_key=f"task:pkt_expire:{packet.id}",
+                    scheduled_at=packet.expires_at,
+                    payload={"packet_no": packet.packet_no},
+                )
             await self._session.commit()
             return await self._get_detail_with_refresh(packet.id)
 
@@ -686,7 +810,7 @@ class PacketService:
             return await self._get_detail_with_refresh(packet.id)
 
         refund_amount = Decimal(packet.total_points).quantize(TWO_PLACES)
-        await self._refund_original_account(
+        refund_tx_id, refund_sfr_id = await self._refund_original_account(
             packet=packet,
             amount=refund_amount,
             idempotency_key=f"pkt_pub_fail_refund:{packet.id}",
@@ -694,6 +818,41 @@ class PacketService:
             reason=f"红包 {packet.packet_no} 发布失败（重试耗尽）全额退款",
         )
         packet.status = PacketStatus.PUBLISH_FAILED.value
+        if gift_round is not None:
+            gift_round.round_status = RoundStatus.REFUNDED.value
+            gift_round.ended_at = publish_now
+            if gift_round.parent_round_id is not None:
+                parent_round = await self._round_repo.get_by_id_for_update(
+                    gift_round.parent_round_id
+                )
+                if parent_round is not None:
+                    parent_round.next_round_id = None
+                    parent_round.next_round_status = NextRoundStatus.FAILED.value
+                    parent_round.round_status = RoundStatus.COMPLETED.value
+                    parent_round.ended_at = publish_now
+                    await self._round_repo.append_event(
+                        round_id=parent_round.id,
+                        event_type=RoundEventType.NEXT_ROUND_FAILED,
+                        event_data={
+                            "failed_child_round_id": gift_round.id,
+                            "failed_packet_id": packet.id,
+                            "reason": error_text,
+                            "refunded_points": format_points(refund_amount),
+                        },
+                        idempotency_key=f"evt:next_failed:{parent_round.id}",
+                        point_transaction_id=refund_tx_id,
+                        staff_fund_record_id=refund_sfr_id,
+                    )
+                    await self._round_repo.append_event(
+                        round_id=parent_round.id,
+                        event_type=RoundEventType.ROUND_COMPLETED,
+                        event_data={
+                            "round_no": parent_round.round_no,
+                            "next_round_status": NextRoundStatus.FAILED.value,
+                            "reason": "next_round_publish_failed",
+                        },
+                        idempotency_key=f"evt:round_completed:{parent_round.id}",
+                    )
         await self._audit_repo.record(
             action_type="PACKET_PUBLISH_FAILED_REFUND",
             target_type="red_packet",
@@ -725,6 +884,7 @@ class PacketService:
         source_info: dict[str, Any] | None = None,
     ) -> PacketCancelResponse:
         """Cancel a scheduled packet before publish and unfreeze funds back to original account."""
+        gift_round = await self._round_repo.get_by_packet_id_for_update(packet_id)
         packet = await self._packet_repo.get_by_id_for_update(packet_id)
         if packet is None:
             raise NotFoundError(f"Red packet {packet_id} not found")
@@ -760,6 +920,9 @@ class PacketService:
             reference_id=packet.id,
         )
         packet.status = PacketStatus.CANCELLED.value
+        if gift_round is not None:
+            gift_round.round_status = RoundStatus.REFUNDED.value
+            gift_round.ended_at = datetime.now(UTC)
         await self._audit_repo.record(
             action_type="PACKET_CANCEL",
             target_type="red_packet",

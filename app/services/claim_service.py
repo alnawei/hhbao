@@ -63,6 +63,7 @@ class ClaimService:
         session: AsyncSession,
         *,
         publisher: TelegramPacketPublisher | None = None,
+        offer_notifier: object | None = None,
     ) -> None:
         self._session = session
         self._packet_repo = PacketRepository(session)
@@ -72,6 +73,7 @@ class ClaimService:
         self._point_service = PointService(session)
         self._task_repo = TaskRepository(session)
         self._publisher = publisher
+        self._offer_notifier = offer_notifier
 
     async def claim_packet(
         self,
@@ -98,7 +100,24 @@ class ClaimService:
         if claimer.status != UserStatus.ACTIVE.value:
             raise AccountFrozenError("账户当前处于冻结状态，无法参与活动。")
 
-        # Lock RedPacket FIRST (consistent lock ordering: RedPacket -> PointAccount)
+        # Gift round packets are handled by Phase 5 RoundService (lock ordering: GiftRound -> RedPacket -> PointAccount)
+        if await self._packet_repo.has_gift_round(packet_id):
+            from app.services.round_service import RoundService
+
+            return await RoundService(
+                self._session,
+                publisher=self._publisher,
+                offer_notifier=self._offer_notifier,  # type: ignore[arg-type]
+            ).claim_round(
+                packet_id=packet_id,
+                claimer_user_id=claimer_user_id,
+                idempotency_key=clean_key,
+                bot_id=bot_id,
+                telegram_chat_id=telegram_chat_id,
+                now=current_now,
+            )
+
+        # Lock RedPacket FIRST for non-round packets (consistent lock ordering: RedPacket -> PointAccount)
         packet = await self._packet_repo.get_by_id_for_update(packet_id)
         if packet is None:
             raise NotFoundError(f"Red packet {packet_id} not found")
@@ -146,10 +165,6 @@ class ClaimService:
                 remaining_points=remaining,
                 is_duplicate=True,
             )
-
-        # Gift round packets are handled by Phase 5 RoundService
-        if await self._packet_repo.has_gift_round(packet.id):
-            raise ConflictError("Gift round packets must be claimed via RoundService")
 
         if (
             packet.status != PacketStatus.ACTIVE.value

@@ -1,6 +1,7 @@
 """User Service Bot router providing read-only personal center flows (BOT_FLOW.md §3)."""
 
 from math import ceil
+from typing import Any
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -17,9 +18,11 @@ from app.bots.user_service.keyboards import (
     build_transactions_keyboard,
     build_user_service_main_menu,
 )
+from app.core.exceptions import AppError
 from app.models.enums import ActivityType
 from app.schemas.point import TransactionCategory
 from app.services.point_service import PointService
+from app.services.round_service import RoundService
 from app.services.user_service import UserService
 from app.utils.decimal_utils import format_points
 
@@ -379,5 +382,89 @@ def create_user_service_router() -> Router:
         if callback.message is not None:
             await callback.message.answer(text, reply_markup=build_back_home_keyboard())
         await callback.answer()
+
+    @router.callback_query(F.data.startswith("rnd:next:confirm:"))
+    async def cb_next_round_confirm(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+        bot_manager: Any = None,
+    ) -> None:
+        try:
+            round_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的轮次参数。", show_alert=True)
+            return
+        user_id = await _identify(
+            callback.from_user, session_factory, bot_id, "confirm_next_round"
+        )
+        if user_id is None:
+            await callback.answer("无法识别用户信息。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                res = await RoundService(
+                    session,
+                    publisher=bot_manager,
+                    offer_notifier=bot_manager,
+                ).confirm_next_round(
+                    round_id=round_id,
+                    actor_user_id=user_id,
+                    idempotency_key=f"usr_next_confirm:{bot_id}:{round_id}:{callback.id}",
+                    auto_publish=True,
+                    source_info={"channel": "user_service_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 已确认创建下一轮礼包：{res.next_round.round_no}\n"
+                f"红包编号：{res.packet.packet_no}\n"
+                f"固定金额：{format_points(res.next_round.total_amount)}（扣除自个人可用积分）\n"
+                f"上一轮状态：{res.parent_round.round_status.value} / {res.parent_round.next_round_status.value}",
+                reply_markup=build_back_home_keyboard(),
+            )
+        await callback.answer("已确认创建下一轮礼包。")
+
+    @router.callback_query(F.data.startswith("rnd:next:decline:"))
+    async def cb_next_round_decline(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+        bot_manager: Any = None,
+    ) -> None:
+        try:
+            round_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的轮次参数。", show_alert=True)
+            return
+        user_id = await _identify(
+            callback.from_user, session_factory, bot_id, "decline_next_round"
+        )
+        if user_id is None:
+            await callback.answer("无法识别用户信息。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                res = await RoundService(
+                    session,
+                    publisher=bot_manager,
+                    offer_notifier=bot_manager,
+                ).decline_next_round(
+                    round_id=round_id,
+                    actor_user_id=user_id,
+                    is_timeout=False,
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"已记录暂不参与下一轮。\n"
+                f"轮次状态：{res.round_status.value} | 下一轮状态：{res.next_round_status.value}",
+                reply_markup=build_back_home_keyboard(),
+            )
+        await callback.answer("已暂不参与下一轮。")
 
     return router

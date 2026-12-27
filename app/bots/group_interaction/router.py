@@ -20,11 +20,12 @@ from app.bots.group_interaction.keyboards import (
 )
 from app.core.exceptions import AppError
 from app.models.bot import TelegramGroup
-from app.models.enums import GroupPermissionCode, PacketType
+from app.models.enums import ClaimStatus, GroupPermissionCode, PacketType, RoundStatus
 from app.services.claim_service import ClaimService
 from app.services.group_service import GroupService
 from app.services.packet_service import PacketService
 from app.services.permission_service import PermissionService
+from app.services.round_service import RoundService, build_round_progress_keyboard
 from app.services.user_service import UserService
 from app.utils.decimal_utils import format_points, parse_decimal_amount
 
@@ -396,7 +397,11 @@ def create_group_interaction_router() -> Router:
         idem_key = f"grp_claim:{bot_id}:{packet_id}:{callback.id}"
         async with session_factory() as session:
             try:
-                res = await ClaimService(session, publisher=bot_manager).claim_packet(
+                res = await ClaimService(
+                    session,
+                    publisher=bot_manager,
+                    offer_notifier=bot_manager,
+                ).claim_packet(
                     packet_id=packet_id,
                     claimer_user_id=user_id,
                     idempotency_key=idem_key,
@@ -406,6 +411,12 @@ def create_group_interaction_router() -> Router:
             except AppError as exc:
                 await callback.answer(exc.message, show_alert=True)
                 return
+        if res.claim_status == ClaimStatus.FROZEN:
+            await callback.answer(
+                f"🎉 领取成功！获得 {format_points(res.claim_points)} 积分（暂冻结，本轮锁定后解冻）",
+                show_alert=True,
+            )
+            return
         await callback.answer(
             f"🎉 领取成功！获得 {format_points(res.claim_points)} 积分",
             show_alert=True,
@@ -427,12 +438,18 @@ def create_group_interaction_router() -> Router:
             await callback.answer("无效的红包参数。", show_alert=True)
             return
         await _ensure_identified(callback.from_user, session_factory, bot_id, bound_group)
+        round_info = None
+        best_info = None
         async with session_factory() as session:
             try:
                 pkt = await PacketService(session).get_packet(packet_id)
                 claims = await ClaimService(session).list_packet_claims(
                     packet_id, page=1, page_size=20
                 )
+                round_service = RoundService(session)
+                round_info = await round_service.get_round_by_packet_id(packet_id)
+                if round_info is not None:
+                    best_info = await round_service.get_best_candidate(round_info.id)
             except AppError as exc:
                 await callback.answer(exc.message, show_alert=True)
                 return
@@ -440,15 +457,166 @@ def create_group_interaction_router() -> Router:
             "🧧 红包领取记录",
             f"编号：{pkt.packet_no} | 状态：{pkt.status.value}",
             f"已领取：{pkt.claimed_count}/{pkt.total_count} | 剩余积分：{format_points(pkt.remaining_points)}",
-            "",
         ]
+        if round_info is not None:
+            lines.append(
+                f"礼包轮次：{round_info.round_no} | 轮次状态：{round_info.round_status.value} "
+                f"| 下一轮状态：{round_info.next_round_status.value}"
+            )
+            if best_info is not None and best_info.display_text:
+                lines.append("")
+                lines.append(best_info.display_text)
+        lines.append("")
         if not claims.items:
             lines.append("暂无领取记录。")
         else:
             for item in claims.items:
                 lines.append(item.display_text)
+        reply_markup = (
+            build_round_progress_keyboard(
+                packet_id,
+                round_info.id,
+                is_active=(round_info.round_status == RoundStatus.ACTIVE),
+            )
+            if round_info is not None
+            else None
+        )
         if callback.message is not None:
-            await callback.message.answer("\n".join(lines))
+            await callback.message.answer("\n".join(lines), reply_markup=reply_markup)
         await callback.answer()
+
+    @router.callback_query(F.data.startswith("rnd:lock:"))
+    async def cb_round_early_lock(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+        bound_group: TelegramGroup | None = None,
+        bot_manager: Any = None,
+    ) -> None:
+        if bound_group is None:
+            await callback.answer("当前群组未授权绑定此 Bot。", show_alert=True)
+            return
+        try:
+            round_id = int((callback.data or "").split(":")[2])
+        except (IndexError, ValueError):
+            await callback.answer("无效的轮次参数。", show_alert=True)
+            return
+        user_id = await _ensure_identified(
+            callback.from_user, session_factory, bot_id, bound_group
+        )
+        if user_id is None:
+            await callback.answer("无法识别用户身份。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                rnd = await RoundService(
+                    session,
+                    publisher=bot_manager,
+                    offer_notifier=bot_manager,
+                ).early_lock_round(
+                    round_id=round_id,
+                    actor_user_id=user_id,
+                    source_info={"channel": "group_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            lines = [
+                f"🔒 轮次 {rnd.round_no} 已锁定并完成结算",
+                f"轮次状态：{rnd.round_status.value} | 下一轮状态：{rnd.next_round_status.value}",
+            ]
+            if rnd.best_display_text:
+                lines.append(rnd.best_display_text)
+            await callback.message.answer("\n".join(lines))
+        await callback.answer("已提前锁定并结算。", show_alert=True)
+
+    @router.callback_query(F.data.startswith("rnd:next:confirm:"))
+    async def cb_next_round_confirm(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+        bound_group: TelegramGroup | None = None,
+        bot_manager: Any = None,
+    ) -> None:
+        if bound_group is None:
+            await callback.answer("当前群组未授权绑定此 Bot。", show_alert=True)
+            return
+        try:
+            round_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的轮次参数。", show_alert=True)
+            return
+        user_id = await _ensure_identified(
+            callback.from_user, session_factory, bot_id, bound_group
+        )
+        if user_id is None:
+            await callback.answer("无法识别用户身份。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                res = await RoundService(
+                    session,
+                    publisher=bot_manager,
+                    offer_notifier=bot_manager,
+                ).confirm_next_round(
+                    round_id=round_id,
+                    actor_user_id=user_id,
+                    idempotency_key=f"grp_next_confirm:{bot_id}:{round_id}:{callback.id}",
+                    auto_publish=True,
+                    source_info={"channel": "group_bot_fallback", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"✅ 已确认创建下一轮礼包：{res.next_round.round_no}\n"
+                f"红包编号：{res.packet.packet_no} | 金额：{format_points(res.next_round.total_amount)}\n"
+                f"上一轮状态：{res.parent_round.round_status.value} / {res.parent_round.next_round_status.value}"
+            )
+        await callback.answer("已确认创建下一轮礼包。")
+
+    @router.callback_query(F.data.startswith("rnd:next:decline:"))
+    async def cb_next_round_decline(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+        bound_group: TelegramGroup | None = None,
+        bot_manager: Any = None,
+    ) -> None:
+        if bound_group is None:
+            await callback.answer("当前群组未授权绑定此 Bot。", show_alert=True)
+            return
+        try:
+            round_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的轮次参数。", show_alert=True)
+            return
+        user_id = await _ensure_identified(
+            callback.from_user, session_factory, bot_id, bound_group
+        )
+        if user_id is None:
+            await callback.answer("无法识别用户身份。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                res = await RoundService(
+                    session,
+                    publisher=bot_manager,
+                    offer_notifier=bot_manager,
+                ).decline_next_round(
+                    round_id=round_id,
+                    actor_user_id=user_id,
+                    is_timeout=False,
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"已记录不参与下一轮（轮次状态：{res.round_status.value} / 下一轮状态：{res.next_round_status.value}）。"
+            )
+        await callback.answer("已放弃下一轮。")
 
     return router

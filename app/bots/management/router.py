@@ -28,6 +28,8 @@ from app.bots.management.keyboards import (
     build_packet_detail_keyboard,
     build_packet_list_keyboard,
     build_packet_management_menu,
+    build_round_detail_keyboard,
+    build_round_list_keyboard,
     build_user_detail_keyboard,
     build_user_list_keyboard,
     build_user_management_menu,
@@ -44,6 +46,7 @@ from app.models.enums import (
     PacketStatus,
     PacketType,
     PermissionEffect,
+    RoundStatus,
     UserStatus,
 )
 from app.schemas.group import GroupConfigUpdateRequest
@@ -54,6 +57,7 @@ from app.services.group_service import GroupService
 from app.services.packet_service import PacketService
 from app.services.permission_service import PermissionService
 from app.services.point_service import PointService
+from app.services.round_service import RoundService
 from app.services.user_service import UserService
 from app.utils.decimal_utils import TWO_PLACES, format_points, parse_decimal_amount
 
@@ -1788,6 +1792,120 @@ def create_management_router() -> Router:
                 "已取消创建福利红包。", reply_markup=build_welfare_menu_keyboard()
             )
         await callback.answer()
+
+    # ------------------------------------------------------------------ #
+    # Gift Round Management (Phase 5 - BOT_FLOW.md §2.7 / GIFT_ROUND_RULES.md)
+    # ------------------------------------------------------------------ #
+    @router.callback_query(F.data.startswith("mgmt:rounds:list:"))
+    async def cb_rounds_list(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            page = max(int((callback.data or "").split(":")[3]), 1)
+        except (IndexError, ValueError):
+            await callback.answer("无效的页码。", show_alert=True)
+            return
+        async with session_factory() as session:
+            res = await RoundService(session).list_rounds(page=page, page_size=PAGE_SIZE)
+        total_pages = max(ceil(res.total / PAGE_SIZE), 1)
+        lines = [f"🎁 礼包轮次列表（第 {page}/{total_pages} 页，共 {res.total} 轮）"]
+        if not res.items:
+            lines.append("暂无礼包轮次记录。")
+        if callback.message is not None:
+            await callback.message.answer(
+                "\n".join(lines),
+                reply_markup=build_round_list_keyboard(
+                    rounds=res.items,
+                    page=page,
+                    total_pages=total_pages,
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:round:detail:"))
+    async def cb_round_detail(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        if await _require_admin_user_id(callback.from_user, session_factory) is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            round_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的轮次 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                r = await RoundService(session).get_round(round_id)
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        best_line = r.best_display_text if r.best_display_text else "暂未产生"
+        text = (
+            "🎁 礼包轮次详情\n\n"
+            f"轮次编号：{r.round_no}\n"
+            f"红包编号：{r.packet_no} | 群组：{r.group_name}\n"
+            f"总额：{format_points(r.total_amount)} | 领取进度：{r.claimed_count}/{r.total_count}\n"
+            f"轮次状态（round_status）：{r.round_status.value}\n"
+            f"下一轮申请状态（next_round_status）：{r.next_round_status.value}\n"
+            f"锁定触发：{r.lock_trigger_type.value if r.lock_trigger_type else '未锁定'}\n"
+            f"上一轮 ID：{r.parent_round_id or '无'} | 下一轮 ID：{r.next_round_id or '无'}\n"
+            f"到期时间：{r.expires_at.strftime('%Y-%m-%d %H:%M UTC')}\n\n"
+            f"{best_line}"
+        )
+        if callback.message is not None:
+            await callback.message.answer(
+                text,
+                reply_markup=build_round_detail_keyboard(
+                    r.id,
+                    is_active=(r.round_status == RoundStatus.ACTIVE),
+                ),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mgmt:round:lock:"))
+    async def cb_round_lock(
+        callback: CallbackQuery,
+        session_factory: async_sessionmaker[AsyncSession],
+        bot_id: int | None = None,
+        bot_manager: Any = None,
+    ) -> None:
+        admin_user_id = await _require_admin_user_id(callback.from_user, session_factory)
+        if admin_user_id is None:
+            await callback.answer("无权限访问管理后台。", show_alert=True)
+            return
+        try:
+            round_id = int((callback.data or "").split(":")[3])
+        except (IndexError, ValueError):
+            await callback.answer("无效的轮次 ID。", show_alert=True)
+            return
+        async with session_factory() as session:
+            try:
+                r = await RoundService(
+                    session,
+                    publisher=bot_manager,
+                    offer_notifier=bot_manager,
+                ).early_lock_round(
+                    round_id=round_id,
+                    actor_user_id=admin_user_id,
+                    source_info={"channel": "management_bot", "bot_id": bot_id},
+                )
+            except AppError as exc:
+                await callback.answer(exc.message, show_alert=True)
+                return
+        if callback.message is not None:
+            await callback.message.answer(
+                f"🔒 轮次 {r.round_no} 已提前锁定并结算\n"
+                f"轮次状态：{r.round_status.value} | 下一轮状态：{r.next_round_status.value}\n"
+                f"{r.best_display_text or ''}",
+                reply_markup=build_round_detail_keyboard(r.id, is_active=False),
+            )
+        await callback.answer("已提前锁定。")
 
     @router.callback_query(
         F.data.in_(
