@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint with lifecycle management and health probes."""
+"""FastAPI application entrypoint with lifecycle management, BotManager, and health probes."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -7,6 +7,11 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from app.api import bots as bots_api
+from app.api import groups as groups_api
+from app.api import webhooks as webhooks_api
+from app.bots.manager import BotManager
+from app.bots.telegram_client import AiogramTokenVerifier
 from app.config import Settings, get_settings
 from app.core.database import (
     check_database_health,
@@ -16,6 +21,8 @@ from app.core.database import (
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
 from app.core.redis import check_redis_health, create_redis_client
+from app.core.security import TokenCipher
+from app.models.enums import BotRuntimeStatus
 
 logger = get_logger(__name__)
 
@@ -28,30 +35,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_engine_from_settings(active_settings)
+        session_factory = create_session_factory(engine)
         redis_client = create_redis_client(active_settings)
+        token_cipher = (
+            TokenCipher(active_settings.token_encryption_key)
+            if active_settings.token_encryption_key.strip()
+            else None
+        )
+        token_verifier = AiogramTokenVerifier()
+        bot_manager = BotManager(
+            session_factory=session_factory,
+            token_cipher=token_cipher,
+            redis_client=redis_client,
+            run_mode=active_settings.bot_run_mode,
+            webhook_base_url=active_settings.webhook_base_url,
+            token_verifier=token_verifier,
+        )
+
         app.state.settings = active_settings
         app.state.db_engine = engine
-        app.state.session_factory = create_session_factory(engine)
+        app.state.session_factory = session_factory
         app.state.redis_client = redis_client
+        app.state.token_cipher = token_cipher
+        app.state.token_verifier = token_verifier
+        app.state.bot_manager = bot_manager
+
+        if active_settings.bot_autostart:
+            await bot_manager.startup_from_database()
+
         logger.info(
             "app_startup",
             app_name=active_settings.app_name,
             env=active_settings.app_env,
             timezone=active_settings.default_timezone,
+            bot_run_mode=active_settings.bot_run_mode,
+            bot_autostart=active_settings.bot_autostart,
         )
         try:
             yield
         finally:
+            await bot_manager.shutdown_all()
             await redis_client.aclose()
             await engine.dispose()
             logger.info("app_shutdown", app_name=active_settings.app_name)
 
     app = FastAPI(
         title=active_settings.app_name,
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     register_exception_handlers(app)
+    app.include_router(bots_api.router)
+    app.include_router(groups_api.router)
+    app.include_router(webhooks_api.router)
 
     @app.get("/health", tags=["system"])
     async def health() -> dict[str, str]:
@@ -85,6 +121,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             logger.warning("readiness_redis_failed", error=str(exc))
             checks["redis"] = {"status": "error", "error": str(exc)}
             overall_ok = False
+
+        bot_manager: BotManager | None = getattr(app.state, "bot_manager", None)
+        if bot_manager is not None:
+            snapshots = bot_manager.list_runtime_snapshots()
+            running_count = sum(
+                1 for s in snapshots if s.runtime_status == BotRuntimeStatus.RUNNING
+            )
+            error_count = sum(
+                1 for s in snapshots if s.runtime_status == BotRuntimeStatus.ERROR
+            )
+            checks["bots"] = {
+                "run_mode": bot_manager.run_mode,
+                "registered": len(snapshots),
+                "running": running_count,
+                "errors": error_count,
+            }
 
         return JSONResponse(
             status_code=200 if overall_ok else 503,

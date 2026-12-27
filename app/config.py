@@ -44,6 +44,7 @@ class Settings(BaseSettings):
 
     bot_run_mode: Literal["polling", "webhook"] = Field(default="polling")
     webhook_base_url: str = Field(default="")
+    bot_autostart: bool = Field(default=False)
 
     @field_validator("default_timezone")
     @classmethod
