@@ -1,0 +1,244 @@
+"""Frozen domain enumerations aligned strictly with docs/."""
+
+from enum import Enum
+
+
+class StrEnumBase(str, Enum):
+    """String enum base ensuring consistent SQL and JSON serialization."""
+
+    def __str__(self) -> str:
+        return self.value
+
+
+def enum_values(enum_cls: type[StrEnumBase]) -> tuple[str, ...]:
+    """Return ordered tuple of string values for an enum class."""
+    return tuple(member.value for member in enum_cls)
+
+
+def sql_in_clause(column_name: str, enum_cls: type[StrEnumBase]) -> str:
+    """Build deterministic SQL CHECK IN (...) expression from an enum class."""
+    quoted = ", ".join(f"'{member.value}'" for member in enum_cls)
+    return f"{column_name} IN ({quoted})"
+
+
+class UserStatus(StrEnumBase):
+    ACTIVE = "ACTIVE"
+    FROZEN = "FROZEN"
+    DISABLED = "DISABLED"
+
+
+class AdminRole(StrEnumBase):
+    SUPER_ADMIN = "SUPER_ADMIN"
+    ADMIN = "ADMIN"
+
+
+class AdminStatus(StrEnumBase):
+    ACTIVE = "ACTIVE"
+    INACTIVE = "INACTIVE"
+
+
+class BotType(StrEnumBase):
+    MANAGEMENT = "MANAGEMENT"
+    USER_SERVICE = "USER_SERVICE"
+    GROUP_INTERACTION = "GROUP_INTERACTION"
+
+
+class BotStatus(StrEnumBase):
+    ACTIVE = "ACTIVE"
+    INACTIVE = "INACTIVE"
+
+
+class BotRuntimeStatus(StrEnumBase):
+    STOPPED = "STOPPED"
+    RUNNING = "RUNNING"
+    ERROR = "ERROR"
+
+
+class GroupStatus(StrEnumBase):
+    ACTIVE = "ACTIVE"
+    INACTIVE = "INACTIVE"
+
+
+class StaffStatus(StrEnumBase):
+    ACTIVE = "ACTIVE"
+    INACTIVE = "INACTIVE"
+
+
+class AssignmentRole(StrEnumBase):
+    PRIMARY = "PRIMARY"
+    ASSISTANT = "ASSISTANT"
+
+
+class AssignmentStatus(StrEnumBase):
+    ACTIVE = "ACTIVE"
+    INACTIVE = "INACTIVE"
+
+
+class GroupRoleName(StrEnumBase):
+    ADMIN = "ADMIN"
+    STAFF = "STAFF"
+    ASSISTANT = "ASSISTANT"
+    USER = "USER"
+
+
+class PermissionEffect(StrEnumBase):
+    ALLOW = "ALLOW"
+    DENY = "DENY"
+
+
+class GroupPermissionCode(StrEnumBase):
+    PACKET_CREATE = "PACKET_CREATE"
+    WELFARE_PACKET_CREATE = "WELFARE_PACKET_CREATE"
+    PACKET_CANCEL = "PACKET_CANCEL"
+    PACKET_VIEW_RECORDS = "PACKET_VIEW_RECORDS"
+    GROUP_CONFIG_EDIT = "GROUP_CONFIG_EDIT"
+    STAFF_MANAGE = "STAFF_MANAGE"
+    ROUND_MANAGE = "ROUND_MANAGE"
+    STATISTICS_VIEW = "STATISTICS_VIEW"
+
+
+class AdminPermissionCode(StrEnumBase):
+    POINT_GRANT = "POINT_GRANT"
+    POINT_DEDUCT = "POINT_DEDUCT"
+
+
+class PointTransactionType(StrEnumBase):
+    ADMIN_GRANT = "ADMIN_GRANT"
+    ADMIN_DEDUCT = "ADMIN_DEDUCT"
+    WELFARE_GRANT = "WELFARE_GRANT"
+    PACKET_CREATE = "PACKET_CREATE"
+    SCHEDULED_PACKET_FREEZE = "SCHEDULED_PACKET_FREEZE"
+    SCHEDULED_PACKET_PUBLISH = "SCHEDULED_PACKET_PUBLISH"
+    SCHEDULED_PACKET_CANCEL_REFUND = "SCHEDULED_PACKET_CANCEL_REFUND"
+    PACKET_CLAIM_DIRECT = "PACKET_CLAIM_DIRECT"
+    PACKET_CLAIM_FREEZE = "PACKET_CLAIM_FREEZE"
+    CLAIM_RELEASE = "CLAIM_RELEASE"
+    CLAIM_REFUND = "CLAIM_REFUND"
+    PACKET_REFUND = "PACKET_REFUND"
+    NEXT_ROUND_CREATE = "NEXT_ROUND_CREATE"
+
+
+class PacketType(StrEnumBase):
+    NORMAL = "NORMAL"
+    WELFARE = "WELFARE"
+
+
+class FundingSourceType(StrEnumBase):
+    USER_ACCOUNT = "USER_ACCOUNT"
+    ADMIN_ACCOUNT = "ADMIN_ACCOUNT"
+    STAFF_FUND_ACCOUNT = "STAFF_FUND_ACCOUNT"
+
+
+class PacketStatus(StrEnumBase):
+    SCHEDULED = "SCHEDULED"
+    PENDING_PUBLISH = "PENDING_PUBLISH"
+    PUBLISHING = "PUBLISHING"
+    ACTIVE = "ACTIVE"
+    SETTLING = "SETTLING"
+    COMPLETED = "COMPLETED"
+    EXPIRED = "EXPIRED"
+    PUBLISH_FAILED = "PUBLISH_FAILED"
+    REFUNDED = "REFUNDED"
+    CANCELLED = "CANCELLED"
+
+
+class ClaimStatus(StrEnumBase):
+    FROZEN = "FROZEN"
+    RELEASED = "RELEASED"
+    REFUNDED = "REFUNDED"
+
+
+class RoundStatus(StrEnumBase):
+    PENDING = "PENDING"
+    ACTIVE = "ACTIVE"
+    BEST_LOCKED = "BEST_LOCKED"
+    SUCCESS = "SUCCESS"
+    EXPIRED = "EXPIRED"
+    ROLLBACK = "ROLLBACK"
+    REFUNDED = "REFUNDED"
+    COMPLETED = "COMPLETED"
+
+
+class NextRoundStatus(StrEnumBase):
+    NOT_AVAILABLE = "NOT_AVAILABLE"
+    OFFERED = "OFFERED"
+    CONFIRMED = "CONFIRMED"
+    DECLINED = "DECLINED"
+    CREATED = "CREATED"
+    FAILED = "FAILED"
+
+
+class NextRoundOfferChannel(StrEnumBase):
+    PRIVATE_CHAT = "PRIVATE_CHAT"
+    GROUP_FALLBACK = "GROUP_FALLBACK"
+
+
+class LockTriggerType(StrEnumBase):
+    ALL_CLAIMED = "ALL_CLAIMED"
+    CREATOR_EARLY_LOCK = "CREATOR_EARLY_LOCK"
+    ADMIN_EARLY_LOCK = "ADMIN_EARLY_LOCK"
+
+
+class RoundEventType(StrEnumBase):
+    ROUND_CREATED = "ROUND_CREATED"
+    ROUND_STARTED = "ROUND_STARTED"
+    CLAIM_CREATED = "CLAIM_CREATED"
+    CLAIM_FROZEN = "CLAIM_FROZEN"
+    BEST_CANDIDATE_UPDATED = "BEST_CANDIDATE_UPDATED"
+    ROUND_LOCKED = "ROUND_LOCKED"
+    BEST_USER_SELECTED = "BEST_USER_SELECTED"
+    CLAIM_RELEASED = "CLAIM_RELEASED"
+    UNCLAIMED_BALANCE_RETURNED = "UNCLAIMED_BALANCE_RETURNED"
+    ROUND_EXPIRED = "ROUND_EXPIRED"
+    ROUND_ROLLBACK_STARTED = "ROUND_ROLLBACK_STARTED"
+    CLAIM_REFUNDED = "CLAIM_REFUNDED"
+    NEXT_ROUND_OFFERED = "NEXT_ROUND_OFFERED"
+    NEXT_ROUND_ACCEPTED = "NEXT_ROUND_ACCEPTED"
+    NEXT_ROUND_DECLINED = "NEXT_ROUND_DECLINED"
+    NEXT_ROUND_CREATED = "NEXT_ROUND_CREATED"
+    NEXT_ROUND_FAILED = "NEXT_ROUND_FAILED"
+    ROUND_COMPLETED = "ROUND_COMPLETED"
+
+
+class StaffFundRecordType(StrEnumBase):
+    ADMIN_ALLOCATE = "ADMIN_ALLOCATE"
+    ADMIN_RECLAIM = "ADMIN_RECLAIM"
+    PACKET_CREATE = "PACKET_CREATE"
+    SCHEDULED_PACKET_FREEZE = "SCHEDULED_PACKET_FREEZE"
+    SCHEDULED_PACKET_PUBLISH = "SCHEDULED_PACKET_PUBLISH"
+    SCHEDULED_PACKET_CANCEL_REFUND = "SCHEDULED_PACKET_CANCEL_REFUND"
+    PACKET_REFUND = "PACKET_REFUND"
+    ROUND_UNCLAIMED_RETURN = "ROUND_UNCLAIMED_RETURN"
+
+
+class InviteLinkStatus(StrEnumBase):
+    ACTIVE = "ACTIVE"
+    INACTIVE = "INACTIVE"
+
+
+class ScheduledTaskType(StrEnumBase):
+    PACKET_SCHEDULED_PUBLISH = "PACKET_SCHEDULED_PUBLISH"
+    PACKET_PUBLISH_RETRY = "PACKET_PUBLISH_RETRY"
+    PACKET_EXPIRE = "PACKET_EXPIRE"
+    ROUND_EXPIRE = "ROUND_EXPIRE"
+    NEXT_ROUND_OFFER_EXPIRE = "NEXT_ROUND_OFFER_EXPIRE"
+    ROUND_RECOVERY = "ROUND_RECOVERY"
+
+
+class ScheduledTaskStatus(StrEnumBase):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class RewardReviewStatus(StrEnumBase):
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
+class ActivityType(StrEnumBase):
+    INTERACTION_ACTIVE = "INTERACTION_ACTIVE"
+    SERVICE_ACTIVE = "SERVICE_ACTIVE"
